@@ -77,3 +77,7 @@ For automatic certificates, omit `tls(...)` and pass `--acme-directory`, `--port
 ## HTTP/3
 
 HTTP/3 is parked on the [`http3`](https://github.com/jthum/runway/tree/http3) branch. It was removed from `main` because it required vendoring and patching Blood's QUIC packages and linking native OpenSSL and ngtcp2 libraries. It can return once Blood supports QUIC cleanly. That branch is based on Blood 0.0.25 and still contains a vendored copy of Runnable.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
