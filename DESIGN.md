@@ -22,11 +22,12 @@ Runway starts from three first principles:
 Runway serves all protocols through one unified `dispatch_request` pipeline:
 
 - **Plain HTTP (TCP `--port`, default `8080`):** Non-blocking epoll reactor (`http.Reactor`) with HTTP/1.1 keep-alive. Also answers ACME HTTP-01 challenges on `/.well-known/acme-challenge/<token>`.
-- **Concurrent HTTPS (TCP `--https-port`, default `8443`):** Non-blocking accept loop feeding a bounded channel and 64 concurrent TLS worker tasks, with per-site SNI certificate selection.
+- **Concurrent HTTPS (TCP `--https-port`, default `8443`):** Epoll-driven (`std.sys.Poll`) non-blocking accept loop feeding a bounded channel and 64 concurrent TLS worker tasks using kernel readiness waits (zero sleep ticks) and per-site SNI certificate selection.
   - **HTTP/2 over TLS (ALPN `h2`):** Multiplexed streams via Blood's `http.H2Conn` feeding the shared dispatch path.
   - **HTTP/1.1 keep-alive fallback (ALPN `http/1.1`):** Persistent connections (up to 1,000 requests/connection, 30 s idle timeout, pipelined-byte preservation, no forced `Connection: close`).
 - **HTTP/3 over QUIC (UDP `--https-port`, enabled by default):** Runs `http.h3.Server` (`pkg/quic`) on the same port as TCP HTTPS. TCP HTTPS responses automatically advertise `Alt-Svc: h3=":<port>"; ma=2592000`. Pass `--no-http3` to disable UDP HTTP/3 and `Alt-Svc`.
-  - *Current Blood `pkg/quic` limitation:* `quic.ServerConfig` accepts a single certificate/key pair rather than an SNI callback, so HTTP/3 serves the first configured TLS certificate until `pkg/quic` adds multi-cert SNI dispatch. TCP HTTPS (H2/H1.1) performs full per-site SNI.
+  - **Multi-cert SNI & live hot-swap:** Vendored `vendor/quic` (see `vendor/quic/UPSTREAM.md`) extends `quic_shim.c` with a `pthread_rwlock_t`-guarded SNI table (`SSL_CTX_set_tlsext_servername_callback` + `SSL_set_SSL_CTX`) supporting exact hostnames, single-label wildcards (`*.example.com`), default fallback (`*`), and live `set_cert` / `remove_cert` hot-swapping. Both `sites/` hot-reloads and ACME HTTP-01 issuance/renewal update HTTP/3 certificates live with zero restarts.
+  - **Self-contained native linking:** On Linux, `vendor/quic/package.blood` statically links `libngtcp2`, `libngtcp2_crypto_ossl`, `libssl`, `libcrypto`, `libz`, and `libzstd`, leaving only glibc (`libc.so.6`, `libm.so.6`) dynamic.
 
 ---
 
@@ -117,7 +118,6 @@ Pipeline (shared by HTTP/1.1, HTTPS/1.1, HTTP/2, and HTTP/3):
 
 ## 7. Roadmap
 
-- **Multi-cert SNI for HTTP/3:** Wire per-site SNI into `http.h3.Server` once Blood's `pkg/quic` exposes an SNI cert-selection callback.
 - **On-Demand TLS & Wildcard DNS-01:** On-demand certificate issuance for pattern/`*` sites (enforcing mandatory `allow()`), plus pluggable DNS-01 provider modules (Cloudflare, GoDaddy) for wildcard certificates.
 - **Events, Caching & Purge Hooks:** Generic `on("request", fn)`, `on("response", fn)`, `on("error", fn)`, `on("file.changed", fn)`, and native response cache + `purge()` for incremental site generation.
 - **Capabilities & Plugins:** Granted capability modules (`server/kv`, `server/db`, `server/fetch`, `schedule`/`cron`) and multi-file plugin hosting.
