@@ -1,0 +1,228 @@
+namespace runnable
+
+// Compact single-byte opcodes (clox-style)
+pub const OP_CONST: u8 = 1
+pub const OP_UNDEFINED: u8 = 2
+pub const OP_NULL: u8 = 3
+pub const OP_TRUE: u8 = 4
+pub const OP_FALSE: u8 = 5
+pub const OP_POP: u8 = 6
+pub const OP_DUP: u8 = 7
+pub const OP_EMPTY: u8 = 8
+pub const OP_INIT_LOCAL: u8 = 9
+
+pub const OP_GET_LOCAL: u8 = 10
+pub const OP_SET_LOCAL: u8 = 11
+pub const OP_GET_UPVAL: u8 = 12
+pub const OP_SET_UPVAL: u8 = 13
+pub const OP_CLOSE_UPVAL: u8 = 14
+pub const OP_GET_GLOBAL: u8 = 15
+// Reads and writes that may happen before a lexical binding is initialized.
+pub const OP_GET_LOCAL_TDZ: u8 = 16
+pub const OP_SET_LOCAL_TDZ: u8 = 17
+pub const OP_GET_UPVAL_TDZ: u8 = 18
+pub const OP_SET_UPVAL_TDZ: u8 = 19
+
+pub const OP_ADD: u8 = 20
+pub const OP_SUB: u8 = 21
+pub const OP_MUL: u8 = 22
+pub const OP_DIV: u8 = 23
+pub const OP_MOD: u8 = 24
+pub const OP_NEG: u8 = 25
+pub const OP_POS: u8 = 26
+pub const OP_NOT: u8 = 27
+pub const OP_EQ: u8 = 28
+pub const OP_NEQ: u8 = 29
+pub const OP_LT: u8 = 30
+pub const OP_LTE: u8 = 31
+pub const OP_GT: u8 = 32
+pub const OP_GTE: u8 = 33
+pub const OP_CONCAT_STR: u8 = 34
+pub const OP_TYPEOF: u8 = 35
+
+pub const OP_JUMP: u8 = 40
+pub const OP_JUMP_IF_FALSE: u8 = 41
+pub const OP_JUMP_IF_TRUE: u8 = 42
+pub const OP_JUMP_IF_NULLISH: u8 = 43
+pub const OP_JUMP_IF_NOT_NULLISH: u8 = 44
+pub const OP_LOOP: u8 = 45
+pub const OP_JUMP_IF_NOT_UNDEF: u8 = 46
+
+pub const OP_NEW_ARRAY: u8 = 50
+pub const OP_NEW_OBJECT: u8 = 51
+pub const OP_GET_PROP: u8 = 52
+pub const OP_SET_PROP: u8 = 53
+pub const OP_GET_INDEX: u8 = 54
+pub const OP_SET_INDEX: u8 = 55
+pub const OP_ARRAY_APPEND: u8 = 56
+pub const OP_ARRAY_SPREAD: u8 = 57
+pub const OP_OBJ_PUT: u8 = 58
+pub const OP_OBJ_SPREAD: u8 = 59
+
+pub const OP_CLOSURE: u8 = 60
+pub const OP_CALL: u8 = 61
+pub const OP_CALL_METHOD: u8 = 62
+pub const OP_RETURN: u8 = 63
+
+pub const OP_PUSH_TRY: u8 = 70
+pub const OP_POP_TRY: u8 = 71
+pub const OP_THROW: u8 = 72
+
+pub const OP_IMPORT: u8 = 80
+pub const OP_EXPORT: u8 = 81
+pub const OP_ARRAY_LEN: u8 = 82
+
+pub enum ConstVal {
+    Num(f64),
+    Str(str),
+}
+
+@derive(Copy)
+pub struct UpvalDesc {
+    pub is_local: bool,
+    pub index: u16,
+}
+
+@derive(Copy)
+pub struct LineRun {
+    pub line: u32,
+    pub count: u32,
+}
+
+pub struct Chunk {
+    pub code: Vec<u8>,
+    pub consts: Vec<ConstVal>,
+    pub lines: Vec<LineRun>,
+}
+
+pub fn Chunk.new() -> Chunk {
+    Chunk { code: [], consts: [], lines: [] }
+}
+
+priv fn Chunk.push_line(mut c: Chunk, line: u32, n: u32) {
+    let ln = c.lines.len()
+    if ln > 0u64 && c.lines[ln - 1u64].line == line {
+        c.lines[ln - 1u64].count += n
+    } else {
+        c.lines.push(LineRun { line: line, count: n })
+    }
+}
+
+pub fn Chunk.line_at(c: Chunk, ip: u64) -> u32 {
+    let n = c.lines.len()
+    let acc: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break 0u32 }
+        acc += c.lines[i].count.to_u64()
+        if ip < acc { break c.lines[i].line }
+        continue(i + 1u64)
+    }
+}
+
+pub fn Chunk.emit_u8(mut c: Chunk, b: u8, line: u32) {
+    c.code.push(b)
+    c.push_line(line, 1u32)
+}
+
+pub fn Chunk.emit_u16(mut c: Chunk, v: u16, line: u32) {
+    c.code.push((v >> 8u16).to_u8())
+    c.code.push((v & 255u16).to_u8())
+    c.push_line(line, 2u32)
+}
+
+pub fn Chunk.emit_op_u16(mut c: Chunk, op: u8, v: u16, line: u32) {
+    c.code.push(op)
+    c.code.push((v >> 8u16).to_u8())
+    c.code.push((v & 255u16).to_u8())
+    c.push_line(line, 3u32)
+}
+
+pub fn Chunk.patch_u16(mut c: Chunk, at: u64, v: u16) {
+    c.code.set(at, (v >> 8u16).to_u8()) catch { std.NotFound => () }
+    c.code.set(at + 1u64, (v & 255u16).to_u8()) catch { std.NotFound => () }
+}
+
+pub fn Chunk.read_u16(c: Chunk, at: u64) -> u16 {
+    let hi = c.code[at].to_u16()
+    let lo = c.code[at + 1u64].to_u16()
+    (hi << 8u16) | lo
+}
+
+pub fn Chunk.add_num(mut c: Chunk, n: f64) -> u16 {
+    let idx = c.consts.len().to_u16()
+    c.consts.push(ConstVal.Num(n))
+    idx
+}
+
+pub fn Chunk.add_str(mut c: Chunk, move s: str) -> u16 {
+    let n = c.consts.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if c.consts.get_view(i) is .Some(cv) {
+            if cv is .Str(existing) && existing == s {
+                return i.to_u16()
+            }
+        }
+        continue(i + 1u64)
+    }
+    let idx = c.consts.len().to_u16()
+    c.consts.push(ConstVal.Str(move s))
+    idx
+}
+
+pub struct Proto {
+    pub name: str,
+    pub arity: u16,
+    pub proto_base: u32,
+    pub module: u32 = 0, // index of the owning module instance inside a Vm
+    pub chunk: Chunk,
+    pub upvalues: Vec<UpvalDesc>,
+}
+
+pub struct Program {
+    pub protos: Vec<Proto>,
+    pub entry: u32,
+}
+
+pub fn Proto.clone_with_base(p: Proto, base: u32) -> Proto {
+    let code: Vec<u8> = []
+    let cn = p.chunk.code.len()
+    loop (i: u64 = 0) {
+        if i >= cn { break }
+        code.push(p.chunk.code[i])
+        continue(i + 1u64)
+    }
+    let consts: Vec<ConstVal> = []
+    let kn = p.chunk.consts.len()
+    loop (i: u64 = 0) {
+        if i >= kn { break }
+        if p.chunk.consts.get_view(i) is .Some(cv) {
+            match cv {
+                .Num(x) => consts.push(ConstVal.Num(x)),
+                .Str(s) => consts.push(ConstVal.Str(s.clone())),
+            }
+        }
+        continue(i + 1u64)
+    }
+    let lines: Vec<LineRun> = []
+    let ln = p.chunk.lines.len()
+    loop (i: u64 = 0) {
+        if i >= ln { break }
+        lines.push(p.chunk.lines[i])
+        continue(i + 1u64)
+    }
+    let upvalues: Vec<UpvalDesc> = []
+    let un = p.upvalues.len()
+    loop (i: u64 = 0) {
+        if i >= un { break }
+        upvalues.push(p.upvalues[i])
+        continue(i + 1u64)
+    }
+    Proto {
+        name: p.name.clone(),
+        arity: p.arity,
+        proto_base: base,
+        chunk: Chunk { code: move code, consts: move consts, lines: move lines },
+        upvalues: move upvalues,
+    }
+}

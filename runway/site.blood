@@ -1,0 +1,503 @@
+namespace runway
+
+/// A compiled script route inside a site's Runnable VM.
+pub struct ScriptRoute {
+    pub method: http.Method,
+    pub pattern: RoutePattern,
+    pub handler: runnable.Handle,
+}
+
+/// Optional explicit TLS certificate files declared via tls(cert, key).
+pub struct TlsFiles {
+    pub cert_path: str,
+    pub key_path: str,
+}
+
+/// Declarative site properties (cloned cheaply for static/redirect hot path without holding the VM).
+pub struct SiteDecl {
+    pub filename: str,
+    pub primary_host: HostPattern,
+    pub aliases: Vec<HostPattern> = [],
+    pub root: Option<str> = .None,
+    pub cache_control: Option<str> = .None,
+    pub redirects: Vec<RedirectRule> = [],
+    pub headers: Vec<(str, str)> = [],
+    pub tls: Option<TlsFiles> = .None,
+}
+
+/// One loaded site, with its declarative config and optional sandboxed Runnable VM.
+/// Purely declarative sites (no routes and no allow predicate) drop their VM right after loading.
+pub struct CompiledSite {
+    pub decl: SiteDecl,
+    pub routes: Vec<ScriptRoute> = [],
+    pub allow_fn: Option<runnable.Handle> = .None,
+    pub vm: Option<runnable.Vm> = .None,
+    pub mtime_ns: i64 = 0,
+    pub file_size: u64 = 0,
+}
+
+/// Result of matching a hostname against a SiteTable.
+pub struct SiteMatch {
+    pub site_idx: u64,
+    pub captures: Vec<(str, str)>,
+}
+
+/// Collection of active compiled sites.
+pub struct SiteTable {
+    pub sites: Vec<CompiledSite> = [],
+}
+
+pub fn SiteTable.new() -> SiteTable {
+    SiteTable { sites: [] }
+}
+
+/// Default per-site Runnable sandbox limits (load and per-request).
+pub fn default_vm_limits() -> runnable.Limits {
+    runnable.Limits {
+        max_steps: 100000u64,
+        max_memory_bytes: 1048576u64,
+        max_call_depth: 64u64,
+        max_duration_ms: 50u64,
+    }
+}
+
+priv fn server_prelude() -> str {
+    "import { root, alias, cache, redirect, header, tls, allow, get, post, put, del, route, json, html, text } from \"server\"\n"
+}
+
+priv fn server_symbols() -> Vec<str> {
+    [
+        "root", "alias", "cache", "redirect", "header", "tls", "allow",
+        "get", "post", "put", "del", "route", "json", "html", "text",
+    ]
+}
+
+priv fn val_to_u16(v: runnable.Value, fallback: u16) -> u16 {
+    if v is .Num(n) {
+        if n >= 100.0 && n <= 599.0 {
+            return n.to_u64().to_u16()
+        }
+    }
+    fallback
+}
+
+priv fn build_helper_response(mut vm: runnable.Vm, status: u16, content_type: str, move body: str) -> runnable.Value fails { runnable.EsError } {
+    let obj = vm.obj_new()?
+    vm.obj_set(obj, "status", runnable.Value.Num(status.to_u64().to_f64()))?
+    let ct_val = vm.str_val(content_type.clone())?
+    vm.obj_set(obj, "content_type", ct_val)?
+    let body_val = vm.str_val(move body)?
+    vm.obj_set(obj, "body", body_val)?
+    obj
+}
+
+priv fn call_response_helper(call: runnable.HostCall, mut vm: runnable.Vm) -> Option<runnable.Value> fails { runnable.EsError } {
+    if call.name == "json" {
+        if call.args.is_empty() {
+            fail runnable.EsError.Runtime { msg: "json() expects at least 1 argument", line: 0u32, func: "json", trace: [] }
+        }
+        let body = vm.to_json(call.args[0])?
+        let status = if call.args.len() > 1u64 { val_to_u16(call.args[1], 200u16) } else { 200u16 }
+        return .Some(build_helper_response(mut vm, status, "application/json; charset=utf-8", move body)?)
+    }
+    if call.name == "html" {
+        if call.args.is_empty() {
+            fail runnable.EsError.Runtime { msg: "html() expects at least 1 argument", line: 0u32, func: "html", trace: [] }
+        }
+        let body = vm.to_str(call.args[0])
+        let status = if call.args.len() > 1u64 { val_to_u16(call.args[1], 200u16) } else { 200u16 }
+        return .Some(build_helper_response(mut vm, status, "text/html; charset=utf-8", move body)?)
+    }
+    if call.name == "text" {
+        if call.args.is_empty() {
+            fail runnable.EsError.Runtime { msg: "text() expects at least 1 argument", line: 0u32, func: "text", trace: [] }
+        }
+        let body = vm.to_str(call.args[0])
+        let status = if call.args.len() > 1u64 { val_to_u16(call.args[1], 200u16) } else { 200u16 }
+        return .Some(build_helper_response(mut vm, status, "text/plain; charset=utf-8", move body)?)
+    }
+    .None
+}
+
+/// Scratch collector populated while evaluating a site config script.
+priv struct SiteBuilder {
+    decl: SiteDecl,
+    routes: Vec<ScriptRoute> = [],
+    allow_fn: Option<runnable.Handle> = .None,
+}
+
+priv fn SiteBuilder.add_route(mut b: SiteBuilder, method: http.Method, pattern: str, fn_val: runnable.Value, mut vm: runnable.Vm) fails { runnable.EsError } {
+    if !(fn_val is .Closure(_)) {
+        fail runnable.EsError.Runtime { msg: "route handler must be a function", line: 0u32, func: "route", trace: [] }
+    }
+    let handle = vm.retain(fn_val)?
+    b.routes.push(ScriptRoute {
+        method: method,
+        pattern: RoutePattern.parse(pattern),
+        handler: handle,
+    })
+}
+
+priv fn SiteBuilder.handle_call(mut b: SiteBuilder, call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
+    if call.module != "server" {
+        fail runnable.EsError.Runtime { msg: "unknown capability module '${call.module}'", line: 0u32, func: call.name.clone(), trace: [] }
+    }
+    if call_response_helper(call, mut vm)? is .Some(v) {
+        return v
+    }
+    if call.name == "root" {
+        if call.args.len() != 1u64 {
+            fail runnable.EsError.Runtime { msg: "root() expects 1 string argument", line: 0u32, func: "root", trace: [] }
+        }
+        let dir = vm.as_str(call.args[0])?
+        b.decl.root = .Some(dir)
+        return runnable.Value.Undefined
+    }
+    if call.name == "alias" {
+        if call.args.len() != 1u64 {
+            fail runnable.EsError.Runtime { msg: "alias() expects 1 hostname argument", line: 0u32, func: "alias", trace: [] }
+        }
+        let raw = vm.as_str(call.args[0])?
+        let .Some(pat) = HostPattern.parse(raw) else {
+            fail runnable.EsError.Runtime { msg: "invalid alias host pattern '$raw'", line: 0u32, func: "alias", trace: [] }
+        }
+        b.decl.aliases.push(move pat)
+        return runnable.Value.Undefined
+    }
+    if call.name == "cache" {
+        if call.args.len() != 1u64 {
+            fail runnable.EsError.Runtime { msg: "cache() expects 1 duration/header argument", line: 0u32, func: "cache", trace: [] }
+        }
+        let spec = vm.as_str(call.args[0])?
+        let cc = parse_cache_control(spec)
+        if !cc.is_empty() {
+            b.decl.cache_control = .Some(cc)
+        }
+        return runnable.Value.Undefined
+    }
+    if call.name == "redirect" {
+        if call.args.len() < 2u64 || call.args.len() > 3u64 {
+            fail runnable.EsError.Runtime { msg: "redirect() expects (from, to, status?)", line: 0u32, func: "redirect", trace: [] }
+        }
+        let from = vm.as_str(call.args[0])?
+        let to = vm.as_str(call.args[1])?
+        let status = if call.args.len() == 3u64 { val_to_u16(call.args[2], 302u16) } else { 302u16 }
+        b.decl.redirects.push(RedirectRule { from: from, to: to, status: status })
+        return runnable.Value.Undefined
+    }
+    if call.name == "header" {
+        if call.args.len() != 2u64 {
+            fail runnable.EsError.Runtime { msg: "header() expects (name, value)", line: 0u32, func: "header", trace: [] }
+        }
+        let name = vm.as_str(call.args[0])?
+        let val = vm.as_str(call.args[1])?
+        b.decl.headers.push((name, val))
+        return runnable.Value.Undefined
+    }
+    if call.name == "tls" {
+        if call.args.len() != 2u64 {
+            fail runnable.EsError.Runtime { msg: "tls() expects (cert_pem_path, key_pem_path)", line: 0u32, func: "tls", trace: [] }
+        }
+        let cert = vm.as_str(call.args[0])?
+        let key = vm.as_str(call.args[1])?
+        b.decl.tls = .Some(TlsFiles { cert_path: cert, key_path: key })
+        return runnable.Value.Undefined
+    }
+    if call.name == "allow" {
+        if call.args.len() != 1u64 || !(call.args[0] is .Closure(_)) {
+            fail runnable.EsError.Runtime { msg: "allow() expects a function (host) => boolean", line: 0u32, func: "allow", trace: [] }
+        }
+        let h = vm.retain(call.args[0])?
+        b.allow_fn = .Some(h)
+        return runnable.Value.Undefined
+    }
+    if call.name == "get" || call.name == "post" || call.name == "put" || call.name == "del" {
+        if call.args.len() != 2u64 {
+            fail runnable.EsError.Runtime { msg: "${call.name}() expects (pattern, handler)", line: 0u32, func: call.name.clone(), trace: [] }
+        }
+        let .Some(method) = parse_method_name(call.name) else {
+            fail runnable.EsError.Runtime { msg: "unknown method", line: 0u32, func: call.name.clone(), trace: [] }
+        }
+        let pat = vm.as_str(call.args[0])?
+        b.add_route(method, pat, call.args[1], mut vm)?
+        return runnable.Value.Undefined
+    }
+    if call.name == "route" {
+        if call.args.len() != 3u64 {
+            fail runnable.EsError.Runtime { msg: "route() expects (method, pattern, handler)", line: 0u32, func: "route", trace: [] }
+        }
+        let m_str = vm.as_str(call.args[0])?
+        let .Some(method) = parse_method_name(m_str) else {
+            fail runnable.EsError.Runtime { msg: "unsupported HTTP method '$m_str'", line: 0u32, func: "route", trace: [] }
+        }
+        let pat = vm.as_str(call.args[1])?
+        b.add_route(method, pat, call.args[2], mut vm)?
+        return runnable.Value.Undefined
+    }
+    fail runnable.EsError.Runtime { msg: "unknown server function '${call.name}'", line: 0u32, func: call.name.clone(), trace: [] }
+}
+
+/// Host layer active while loading a site config script.
+priv layer LoadHost(builder: std.sync.Shared<std.sync.Mutex<SiteBuilder>>): runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
+        builder.with_mutex() { b => b.handle_call(call, mut vm)? }
+    }
+}
+
+/// Host layer active while executing a request handler (allows json/html/text, forbids mutating config).
+pub layer RuntimeHost: runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
+        if call.module == "server" {
+            if call_response_helper(call, mut vm)? is .Some(v) {
+                return v
+            }
+        }
+        fail runnable.EsError.Runtime {
+            msg: "'${call.name}' can only be called at top level while loading a site file",
+            line: 0u32,
+            func: call.name.clone(),
+            trace: [],
+        }
+    }
+}
+
+/// Error returned when a site file fails to load.
+pub struct LoadError {
+    pub filename: str,
+    pub message: str,
+}
+
+/// Compiles a single site config from its filename and source code.
+pub fn compile_site_source(
+    filename: str,
+    source: str,
+    mtime_ns: i64,
+    file_size: u64,
+) -> CompiledSite needs { std.sys.Clock } fails { LoadError } {
+    let .Some(spec) = filename_to_host_spec(filename) else {
+        fail LoadError { filename: filename.clone(), message: "invalid site filename (expected <domain>.js)" }
+    }
+    let .Some(primary) = HostPattern.parse(spec) else {
+        fail LoadError { filename: filename.clone(), message: "invalid host pattern '$spec'" }
+    }
+
+    let vm = runnable.Vm.new(default_vm_limits())
+    vm.mount("server", server_symbols())
+
+    let full_src = server_prelude()
+    full_src.push(source)
+
+    let builder_box = std.sync.Shared.new_mutex(SiteBuilder {
+        decl: SiteDecl { filename: filename.clone(), primary_host: move primary },
+    })
+    defer builder_box.release_mutex()
+
+    let eval_err: Option<str> = provide { LoadHost(builder_box) } {
+        try {
+            let _ = vm.eval(full_src)?
+            .None
+        } catch { e => .Some(e.message()) }
+    }
+    if eval_err is .Some(msg) {
+        fail LoadError { filename: filename.clone(), message: msg }
+    }
+
+    let (decl, routes, allow_fn) = builder_box.with_mutex() { b =>
+        (b.decl.clone(), b.routes.clone(), b.allow_fn)
+    }
+
+    // Drop the VM immediately for purely declarative sites so static sites pay zero VM memory.
+    let needs_vm = !routes.is_empty() || (allow_fn is .Some(_))
+    let kept_vm: Option<runnable.Vm> = if needs_vm { .Some(move vm) } else { .None }
+
+    CompiledSite {
+        decl: move decl,
+        routes: move routes,
+        allow_fn: allow_fn,
+        vm: move kept_vm,
+        mtime_ns: mtime_ns,
+        file_size: file_size,
+    }
+}
+
+/// Loads all .js site files from a directory. Bad files are logged and skipped without blocking others.
+pub fn load_sites_dir(dir: str) -> (SiteTable, Vec<LoadError>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name.ends_with(".js") && !e.hidden {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+
+    let table = SiteTable.new()
+    let errors: Vec<LoadError> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        let path = "$dir/$name"
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+        let .Some(st) = st_opt else { continue }
+        let src_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+        let .Some(src) = src_opt else {
+            errors.push(LoadError { filename: name.clone(), message: "failed to read UTF-8 file" })
+            continue
+        }
+        let site_res: Result<CompiledSite, LoadError> = try { .Ok(compile_site_source(name, src, st.modified.ns, st.len)?) } catch { err => .Err(move err) }
+        match site_res {
+            .Ok(site) => table.sites.push(move site),
+            .Err(err) => errors.push(move err),
+        }
+    }
+    (move table, move errors)
+}
+
+/// Reloads only added, modified, or deleted .js files in 'dir', keeping healthy sites untouched
+/// if a modified file fails to compile. Returns (changed, errors).
+pub fn SiteTable.reload_dir(mut table: SiteTable, dir: str) -> (bool, Vec<LoadError>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name.ends_with(".js") && !e.hidden {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+
+    let errors: Vec<LoadError> = []
+    let changed = false
+
+    // Map existing sites by filename for quick lookup.
+    let old_sites = std.mem.take(mut table.sites)
+    let kept: Vec<CompiledSite> = []
+    let seen: Set<str> = Set.new()
+
+    // First check for deleted files.
+    for i in 0..names.len() {
+        let _ = seen.insert(names[i].clone())
+    }
+    for i in 0..old_sites.len() {
+        if !seen.contains(old_sites[i].decl.filename) {
+            changed = true
+        }
+    }
+
+    // Move old sites into a map by filename so we can preserve unchanged or fallback on error.
+    let old_map: Map<str, CompiledSite> = Map.new()
+    for i in 0..old_sites.len() {
+        // We need to move out of old_sites; use index access via pop/reverse or drain.
+        let _ = i
+    }
+    // Drain old_sites from back into old_map (order doesn't matter since we iterate sorted names).
+    while !old_sites.is_empty() {
+        let s = old_sites.pop() catch { _ => break }
+        let fname = s.decl.filename.clone()
+        old_map.insert(move fname, move s)
+    }
+
+    for i in 0..names.len() {
+        let name = names[i]
+        let path = "$dir/$name"
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+        let .Some(st) = st_opt else { continue }
+        let prev = old_map.remove(name)
+        if prev is .Some(existing) {
+            if existing.mtime_ns == st.modified.ns && existing.file_size == st.len {
+                kept.push(move existing)
+                continue
+            }
+            // File changed: try to recompile; on failure keep existing working site!
+            let src_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+            let .Some(src) = src_opt else {
+                errors.push(LoadError { filename: name.clone(), message: "failed to read UTF-8 file" })
+                kept.push(move existing)
+                continue
+            }
+            let res: Result<CompiledSite, LoadError> = try { .Ok(compile_site_source(name, src, st.modified.ns, st.len)?) } catch { err => .Err(move err) }
+            match res {
+                .Ok(compiled) => {
+                    changed = true
+                    kept.push(move compiled)
+                }
+                .Err(err) => {
+                    errors.push(move err)
+                    kept.push(move existing)
+                }
+            }
+        } else {
+            // New file
+            let src_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+            let .Some(src) = src_opt else {
+                errors.push(LoadError { filename: name.clone(), message: "failed to read UTF-8 file" })
+                continue
+            }
+            let res: Result<CompiledSite, LoadError> = try { .Ok(compile_site_source(name, src, st.modified.ns, st.len)?) } catch { err => .Err(move err) }
+            match res {
+                .Ok(compiled) => {
+                    changed = true
+                    kept.push(move compiled)
+                }
+                .Err(err) => errors.push(move err),
+            }
+        }
+    }
+
+    table.sites = move kept
+    (changed, move errors)
+}
+
+/// Matches a normalized hostname against the SiteTable.
+/// Precedence: exact (tier 2) > pattern with more literal labels (tier 1) > catch-all (tier 0).
+pub fn SiteTable.match_host(table: SiteTable, raw_host: str) -> Option<SiteMatch> {
+    let host = normalize_host(raw_host)
+    if host.is_empty() { return .None }
+
+    let best_idx: Option<u64> = .None
+    let best_tier: u8 = 0u8
+    let best_lit: u64 = 0u64
+    let best_caps: Vec<(str, str)> = []
+
+    for i in 0..table.sites.len() {
+        let decl = table.sites[i].decl
+        // Check primary host
+        if decl.primary_host.matches(host) is .Some(caps) {
+            let tier = decl.primary_host.tier()
+            let lit = decl.primary_host.literal_count
+            let better = match best_idx {
+                .None => true,
+                .Some(_) => tier > best_tier || (tier == best_tier && lit > best_lit),
+            }
+            if better {
+                best_idx = .Some(i)
+                best_tier = tier
+                best_lit = lit
+                best_caps = move caps
+            }
+        }
+        // Check aliases
+        for a in 0..decl.aliases.len() {
+            let ap = decl.aliases[a]
+            if ap.matches(host) is .Some(caps) {
+                let tier = ap.tier()
+                let lit = ap.literal_count
+                let better = match best_idx {
+                    .None => true,
+                    .Some(_) => tier > best_tier || (tier == best_tier && lit > best_lit),
+                }
+                if better {
+                    best_idx = .Some(i)
+                    best_tier = tier
+                    best_lit = lit
+                    best_caps = move caps
+                }
+            }
+        }
+    }
+
+    match best_idx {
+        .Some(idx) => .Some(SiteMatch { site_idx: idx, captures: move best_caps }),
+        .None => .None,
+    }
+}

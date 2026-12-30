@@ -1,0 +1,214 @@
+namespace runway
+
+priv struct CliConfig {
+    sites_dir: str = "./sites",
+    bind: str = "127.0.0.1",
+    http_port: u16 = 8080u16,
+    https_port: u16 = 0u16,
+    reload_ms: u64 = 500u64,
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliConfig {
+    let cfg = CliConfig {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--sites" && i + 1u64 < args.len() {
+            cfg.sites_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--bind" && i + 1u64 < args.len() {
+            cfg.bind = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            let p = std.num.parse_u64(args[i + 1u64]) catch { _ => 8080u64 }
+            cfg.http_port = p.to_u16()
+            i += 2u64
+        } else if a == "--https-port" && i + 1u64 < args.len() {
+            let p = std.num.parse_u64(args[i + 1u64]) catch { _ => 0u64 }
+            cfg.https_port = p.to_u16()
+            i += 2u64
+        } else if a == "--reload-ms" && i + 1u64 < args.len() {
+            cfg.reload_ms = std.num.parse_u64(args[i + 1u64]) catch { _ => 500u64 }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    cfg
+}
+
+priv fn parse_bind_addr(bind: str) -> u32 {
+    if bind == "0.0.0.0" || bind == "*" {
+        return http.ANY_ADDR
+    }
+    http.LOOPBACK
+}
+
+priv fn log_err(msg: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_err_bytes("[runway] $msg\n") catch { _ => () }
+}
+
+priv fn log_out(msg: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("[runway] $msg\n") catch { _ => () }
+}
+
+priv fn run_reload_loop(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    interval_ms: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if interval_ms == 0u64 { return }
+    loop {
+        if stop.load(std.sync.Ordering.Relaxed) { break }
+        std.sys.Clock.sleep(std.time.millis(interval_ms.to_i64()))
+        if stop.load(std.sync.Ordering.Relaxed) { break }
+        let (changed, errs, tls_errs) = state.with_mutex() { st =>
+            let reload_res: Option<(bool, Vec<LoadError>)> = try { .Some(st.table.reload_dir(st.sites_dir)?) } catch { _ => .None }
+            let .Some((ch, load_errs)) = reload_res else {
+                let e1: Vec<LoadError> = []
+                let e2: Vec<LoadError> = []
+                return (false, move e1, move e2)
+            }
+            let t_errs: Vec<LoadError> = []
+            if ch {
+                let (new_tls, te) = build_tls_server(st.table)
+                let old_tls = std.mem.replace(mut st.tls_server, move new_tls)
+                match move old_tls { .Some(t) => t.close(), .None => () }
+                t_errs = move te
+            }
+            (ch, move load_errs, move t_errs)
+        }
+        for i in 0..errs.len() {
+            log_err("reload error in ${errs[i].filename}: ${errs[i].message}")
+        }
+        for i in 0..tls_errs.len() {
+            log_err("tls error in ${tls_errs[i].filename}: ${tls_errs[i].message}")
+        }
+        if changed {
+            let count = state.with_mutex() { st => st.table.sites.len() }
+            log_out("reloaded sites ($count active)")
+        }
+    }
+}
+
+priv fn run_https_loop(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    loop {
+        if stop.load(std.sync.Ordering.Relaxed) { break }
+        let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+        let .Some(fd) = fd_opt else {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        handle_tls_connection(state, move fd)
+    }
+}
+
+priv fn serve_http_reactor(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    http_fd: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(http_fd, true)?
+    let cfg = http.Config {}
+    let reactor = http.Reactor.open(cfg, http_fd.borrow().raw_fd(), 1024u64)?
+    let transport = http.SocketTransport { listener: http_fd.borrow().raw_fd() }
+    let date_cache = http.DateCache.new()
+    defer reactor.close_sockets(transport)
+
+    provide { RunwayConnHandler(state) } {
+        loop {
+            if stop.load(std.sync.Ordering.Relaxed) { break }
+            let now = date_cache.now()
+            reactor.wait_capped(now.ms, 50u64)?
+            let now2 = date_cache.now()
+            reactor.dispatch_handler_service_sockets(transport, now2)?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let cfg = parse_cli(args)
+
+    let (table, errs) = load_sites_dir(cfg.sites_dir)?
+    for i in 0..errs.len() {
+        log_err("load error in ${errs[i].filename}: ${errs[i].message}")
+    }
+    let (tls_srv, tls_errs) = build_tls_server(table)
+    for i in 0..tls_errs.len() {
+        log_err("tls error in ${tls_errs[i].filename}: ${tls_errs[i].message}")
+    }
+
+    let site_count = table.sites.len()
+    let has_tls = tls_srv is .Some(_)
+    let state = std.sync.Shared.new_mutex(ServerState {
+        sites_dir: cfg.sites_dir.clone(),
+        table: move table,
+        tls_server: move tls_srv,
+    })
+    defer release_state(move state)
+
+    let bind_addr = parse_bind_addr(cfg.bind)
+    let http_fd = http.listen_on(bind_addr, cfg.http_port)?
+    defer std.sys.Net.close_quiet(move http_fd)
+    log_out("listening HTTP on ${cfg.bind}:${cfg.http_port} ($site_count sites from ${cfg.sites_dir})")
+
+    let reload_ms = cfg.reload_ms
+    if cfg.https_port > 0u16 {
+        let https_fd = http.listen_on(bind_addr, cfg.https_port)?
+        defer std.sys.Net.close_quiet(move https_fd)
+        let tls_note = if has_tls { "TLS ready" } else { "no certs yet" }
+        log_out("listening HTTPS on ${cfg.bind}:${cfg.https_port} ($tls_note)")
+
+        let stop = std.sync.Atomic.new(false)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let t_reload = fork {
+                    let state_r = state.share()
+                    defer release_state(move state_r)
+                    run_reload_loop(state_r, reload_ms, stop)
+                }
+                let t_https = fork {
+                    let state_t = state.share()
+                    defer release_state(move state_t)
+                    run_https_loop(state_t, https_fd, stop)
+                }
+                let http_res = serve_http_reactor(state, http_fd, stop) catch { e => {
+                    stop.store(true, std.sync.Ordering.Relaxed)
+                    t_reload.join_ok()
+                    t_https.join_ok()
+                    fail e
+                } }
+                let _ = http_res
+                stop.store(true, std.sync.Ordering.Relaxed)
+                t_reload.join_ok()
+                t_https.join_ok()
+            }
+        }
+    } else {
+        let stop = std.sync.Atomic.new(false)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let t_reload = fork {
+                    let state_r = state.share()
+                    defer release_state(move state_r)
+                    run_reload_loop(state_r, reload_ms, stop)
+                }
+                let http_res = serve_http_reactor(state, http_fd, stop) catch { e => {
+                    stop.store(true, std.sync.Ordering.Relaxed)
+                    t_reload.join_ok()
+                    fail e
+                } }
+                let _ = http_res
+                stop.store(true, std.sync.Ordering.Relaxed)
+                t_reload.join_ok()
+            }
+        }
+    }
+
+    0u8
+}

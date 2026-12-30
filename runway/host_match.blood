@@ -1,0 +1,158 @@
+namespace runway
+
+/// One label of a parsed host pattern.
+pub enum HostLabel {
+    Literal(str),
+    Param(str),
+}
+
+/// A parsed host pattern: exact host, named-label pattern, or catch-all '*'.
+pub struct HostPattern {
+    pub raw: str,
+    pub is_catch_all: bool = false,
+    pub labels: Vec<HostLabel> = [],
+    pub literal_count: u64 = 0,
+}
+
+/// Lowercases an ASCII string.
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+/// Strips optional ":port", trailing dot, and whitespace from a Host header value, then lowercases.
+pub fn normalize_host(raw: str) -> str {
+    let trimmed = raw.trim()
+    let cut = trimmed.find(":") catch { _ => trimmed.len() }
+    let no_port = trimmed[0..cut].clone()
+    let clean = if no_port.ends_with(".") && no_port.len() > 1u64 {
+        no_port[0..(no_port.len() - 1u64)].clone()
+    } else {
+        no_port
+    }
+    to_lower_ascii(clean)
+}
+
+/// Checks whether a single captured DNS label is safe ([a-z0-9-], non-empty, no leading/trailing '-').
+pub fn is_safe_dns_label(label: str) -> bool {
+    let n = label.len()
+    if n == 0u64 || n > 63u64 { return false }
+    if label.byte(0u64) == '-' || label.byte(n - 1u64) == '-' { return false }
+    for i in 0..n {
+        let b = label.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Checks whether a full hostname contains only safe DNS label characters and dots.
+pub fn is_safe_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253u64 { return false }
+    let parts = host.split(".")
+    if parts.is_empty() { return false }
+    for i in 0..parts.len() {
+        if !is_safe_dns_label(parts[i]) { return false }
+    }
+    true
+}
+
+/// Converts a site filename (e.g. "oddmint.com.js", "_client.oddmint.com.js", "_.js")
+/// into a canonical host pattern string ("oddmint.com", ":client.oddmint.com", "*").
+pub fn filename_to_host_spec(filename: str) -> Option<str> {
+    if !filename.ends_with(".js") { return .None }
+    let stem = filename[0..(filename.len() - 3u64)].clone()
+    if stem.is_empty() { return .None }
+    if stem == "_" { return .Some("*") }
+    let parts = stem.split(".")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { return .None }
+        if p.starts_with("_") && p.len() > 1u64 {
+            let name = to_lower_ascii(p[1..p.len()].clone())
+            out.push(":$name")
+        } else {
+            out.push(to_lower_ascii(p))
+        }
+    }
+    .Some(std.text.join(out, "."))
+}
+
+/// Parses a host pattern string ("oddmint.com", ":client.oddmint.com", or "*").
+pub fn HostPattern.parse(spec: str) -> Option<HostPattern> {
+    let norm = to_lower_ascii(spec.trim())
+    if norm.is_empty() { return .None }
+    if norm == "*" {
+        return .Some(HostPattern { raw: "*", is_catch_all: true, labels: [], literal_count: 0 })
+    }
+    let parts = norm.split(".")
+    let labels: Vec<HostLabel> = []
+    let lit: u64 = 0
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { return .None }
+        if p.starts_with(":") {
+            if p.len() <= 1u64 { return .None }
+            labels.push(HostLabel.Param(p[1..p.len()].clone()))
+        } else {
+            labels.push(HostLabel.Literal(p.clone()))
+            lit += 1u64
+        }
+    }
+    .Some(HostPattern { raw: norm, is_catch_all: false, labels: move labels, literal_count: lit })
+}
+
+/// Returns true if this pattern has no wildcards or parameters.
+pub fn HostPattern.is_exact(p: HostPattern) -> bool {
+    !p.is_catch_all && p.literal_count == p.labels.len()
+}
+
+/// Specificity tier: 2 = exact, 1 = pattern, 0 = catch-all.
+pub fn HostPattern.tier(p: HostPattern) -> u8 {
+    if p.is_exact() { return 2u8 }
+    if p.is_catch_all { return 0u8 }
+    1u8
+}
+
+/// Matches a normalized hostname against a HostPattern.
+/// Returns captured (name, value) pairs on match.
+pub fn HostPattern.matches(p: HostPattern, host: str) -> Option<Vec<(str, str)>> {
+    if p.is_catch_all {
+        if !is_safe_host(host) { return .None }
+        return .Some([])
+    }
+    let parts = host.split(".")
+    if parts.len() != p.labels.len() { return .None }
+    let captures: Vec<(str, str)> = []
+    for i in 0..p.labels.len() {
+        match p.labels[i] {
+            .Literal(lit) => {
+                if parts[i] != lit { return .None }
+            }
+            .Param(name) => {
+                if !is_safe_dns_label(parts[i]) { return .None }
+                captures.push((name.clone(), parts[i].clone()))
+            }
+        }
+    }
+    .Some(move captures)
+}
+
+/// Interpolates ":host" and captured host ":param" placeholders into a template (such as root path).
+pub fn expand_host_template(tmpl: str, host: str, captures: Vec<(str, str)>) -> str {
+    let out = tmpl.replace(":host", host)
+    for i in 0..captures.len() {
+        let (k, v) = captures[i]
+        out = out.replace(":$k", v)
+    }
+    out
+}

@@ -1,0 +1,1983 @@
+namespace runnable
+
+priv const PREC_NONE: u8 = 0
+priv const PREC_ASSIGN: u8 = 1
+priv const PREC_TERNARY: u8 = 2
+priv const PREC_NULLISH: u8 = 3
+priv const PREC_OR: u8 = 4
+priv const PREC_AND: u8 = 5
+priv const PREC_EQUALITY: u8 = 6
+priv const PREC_COMP: u8 = 7
+priv const PREC_TERM: u8 = 8
+priv const PREC_FACTOR: u8 = 9
+priv const PREC_UNARY: u8 = 10
+priv const PREC_CALL: u8 = 11
+
+// Cap on the recursion of the parser. Each active statement and expression
+// counts one level, so a nested block costs 1 and a nested function expression 3.
+pub const MAX_NESTING: u32 = 256
+
+priv struct Local {
+    name: str,
+    depth: u32,
+    is_const: bool,
+    is_captured: bool,
+    // Declared ahead of its declaration by scope hoisting, not yet declared.
+    pending: bool = false,
+}
+
+priv struct LoopCtx {
+    scope_depth: u32,
+    continue_target: u64,
+    is_for_of: bool,
+    try_depth: u32,
+    continue_jumps: Vec<u64>,
+    break_jumps: Vec<u64>,
+}
+
+priv struct FnState {
+    name: str,
+    arity: u16,
+    chunk: Chunk,
+    locals: Vec<Local>,
+    upvalues: Vec<UpvalDesc>,
+    loops: Vec<LoopCtx>,
+    scope_depth: u32,
+    try_depth: u32 = 0,
+}
+
+priv fn FnState.new(move name: str, arity: u16) -> FnState {
+    let locals: Vec<Local> = []
+    locals.push(Local { name: "", depth: 0, is_const: true, is_captured: false, pending: false })
+    FnState {
+        name: move name,
+        arity: arity,
+        chunk: Chunk.new(),
+        locals: move locals,
+        upvalues: [],
+        loops: [],
+        scope_depth: 0,
+    }
+}
+
+// A lexer position, so replaying an expression never copies the source.
+priv struct SavedExpr {
+    pos: u64,
+    line: u32,
+    depths: Vec<u32>,
+    cur: Token,
+    prev: Token,
+}
+
+priv struct DestructItem {
+    prop: str,
+    alias: str,
+    has_default: bool,
+    default_expr: Option<SavedExpr>,
+    slot: u16 = 0,
+}
+
+priv struct ParamDefault {
+    slot: u16,
+    default_expr: Option<SavedExpr>,
+}
+
+priv struct Compiler {
+    lx: Lexer,
+    cur: Token,
+    prev: Token,
+    protos: Vec<Proto>,
+    fns: Vec<FnState>,
+    nesting: u32 = 0,
+    overflow: bool = false,
+    hoists: HoistIndex = HoistIndex {},
+    prev_end: u64 = 0, // source offset just past 'prev'
+}
+
+priv fn Compiler.enter(mut c: Compiler) fails { EsError } {
+    if c.nesting >= MAX_NESTING {
+        fail EsError.Syntax { msg: "maximum nesting depth exceeded ($MAX_NESTING)", line: c.cur.line }
+    }
+    c.nesting += 1u32
+}
+
+// Narrows a table index to its 16-bit operand; overflow fails compilation.
+priv fn Compiler.index16(mut c: Compiler, n: u64) -> u16 {
+    if n > 65535u64 {
+        c.overflow = true
+        return 0u16
+    }
+    n.to_u16()
+}
+
+priv fn Compiler.cur_fn_idx(c: Compiler) -> u64 {
+    c.fns.len() - 1u64
+}
+
+priv fn Compiler.line(c: Compiler) -> u32 {
+    c.prev.line
+}
+
+priv fn Compiler.advance(mut c: Compiler) fails { EsError } {
+    c.prev_end = c.lx.pos
+    let next_tok = c.lx.next()?
+    c.prev = move c.cur
+    c.cur = move next_tok
+}
+
+priv fn Compiler.check(c: Compiler, k: TokKind) -> bool {
+    c.cur.kind == k
+}
+
+priv fn Compiler.eat(mut c: Compiler, k: TokKind) -> bool fails { EsError } {
+    if c.cur.kind == k {
+        c.advance()?
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Compiler.expect(mut c: Compiler, k: TokKind, msg: str) fails { EsError } {
+    if c.cur.kind == k {
+        c.advance()?
+    } else {
+        fail EsError.Syntax { msg: msg.clone(), line: c.cur.line }
+    }
+}
+
+priv fn Compiler.emit_u8(mut c: Compiler, b: u8) {
+    let idx = c.cur_fn_idx()
+    let ln = c.line()
+    c.fns[idx].chunk.emit_u8(b, ln)
+}
+
+priv fn Compiler.emit_u16(mut c: Compiler, v: u16) {
+    let idx = c.cur_fn_idx()
+    let ln = c.line()
+    c.fns[idx].chunk.emit_u16(v, ln)
+}
+
+priv fn Compiler.emit_op_u16(mut c: Compiler, op: u8, v: u16) {
+    let idx = c.cur_fn_idx()
+    let ln = c.line()
+    c.fns[idx].chunk.emit_op_u16(op, v, ln)
+}
+
+priv fn Compiler.emit_jump(mut c: Compiler, op: u8) -> u64 {
+    let idx = c.cur_fn_idx()
+    let ln = c.line()
+    c.fns[idx].chunk.emit_u8(op, ln)
+    let pos = c.fns[idx].chunk.code.len()
+    c.fns[idx].chunk.emit_u16(0u16, ln)
+    pos
+}
+
+priv fn Compiler.patch_jump(mut c: Compiler, pos: u64) fails { EsError } {
+    let idx = c.cur_fn_idx()
+    let target = c.fns[idx].chunk.code.len()
+    let dist = target - pos - 2u64
+    if dist > 65535u64 {
+        fail EsError.Syntax { msg: "jump offset too large", line: c.prev.line }
+    }
+    c.fns[idx].chunk.patch_u16(pos, dist.to_u16())
+}
+
+priv fn Compiler.emit_loop(mut c: Compiler, loop_start: u64) fails { EsError } {
+    let idx = c.cur_fn_idx()
+    let ln = c.line()
+    c.fns[idx].chunk.emit_u8(OP_LOOP, ln)
+    let dist = c.fns[idx].chunk.code.len() - loop_start + 2u64
+    if dist > 65535u64 {
+        fail EsError.Syntax { msg: "loop body too large", line: c.prev.line }
+    }
+    c.fns[idx].chunk.emit_u16(dist.to_u16(), ln)
+}
+
+priv fn Compiler.add_num_const(mut c: Compiler, n: f64) -> u16 {
+    let idx = c.cur_fn_idx()
+    if c.fns[idx].chunk.consts.len() > 65535u64 { return c.index16(65536u64) }
+    c.fns[idx].chunk.add_num(n)
+}
+
+priv fn Compiler.add_str_const(mut c: Compiler, move s: str) -> u16 {
+    let idx = c.cur_fn_idx()
+    if c.fns[idx].chunk.consts.len() > 65535u64 { return c.index16(65536u64) }
+    c.fns[idx].chunk.add_str(move s)
+}
+
+priv fn Compiler.begin_scope(mut c: Compiler) {
+    let idx = c.cur_fn_idx()
+    c.fns[idx].scope_depth += 1u32
+}
+
+priv fn Compiler.end_scope(mut c: Compiler) {
+    let idx = c.cur_fn_idx()
+    let ln = c.line()
+    c.fns[idx].scope_depth -= 1u32
+    let depth = c.fns[idx].scope_depth
+    loop () {
+        let n = c.fns[idx].locals.len()
+        if n == 0u64 { break }
+        if c.fns[idx].locals[n - 1u64].depth <= depth { break }
+        let loc = c.fns[idx].locals.pop() catch { std.NotFound => break }
+        if loc.is_captured {
+            c.fns[idx].chunk.emit_u8(OP_CLOSE_UPVAL, ln)
+        } else {
+            c.fns[idx].chunk.emit_u8(OP_POP, ln)
+        }
+        continue()
+    }
+}
+
+priv fn Compiler.unwind_to_depth(mut c: Compiler, target_depth: u32) {
+    let idx = c.cur_fn_idx()
+    let ln = c.line()
+    let n = c.fns[idx].locals.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        let k = i - 1u64
+        if c.fns[idx].locals[k].depth <= target_depth { break }
+        if c.fns[idx].locals[k].is_captured {
+            c.fns[idx].chunk.emit_u8(OP_CLOSE_UPVAL, ln)
+        } else {
+            c.fns[idx].chunk.emit_u8(OP_POP, ln)
+        }
+        continue(k)
+    }
+}
+
+priv fn Compiler.declare_local(mut c: Compiler, move name: str, is_const: bool) -> u16 fails { EsError } {
+    let idx = c.cur_fn_idx()
+    let depth = c.fns[idx].scope_depth
+    let n = c.fns[idx].locals.len()
+    if n >= 65535u64 {
+        fail EsError.Syntax { msg: "too many local variables", line: c.prev.line }
+    }
+    if name.len() > 0u64 {
+        loop (i: u64 = n) {
+            if i == 0u64 { break }
+            let k = i - 1u64
+            if c.fns[idx].locals[k].depth < depth { break }
+            if c.fns[idx].locals[k].name == name {
+                if c.fns[idx].locals[k].pending {
+                    c.fns[idx].locals[k].is_const = is_const
+                    return k.to_u16()
+                }
+                fail EsError.Syntax { msg: "redeclaration of '$name' in same scope", line: c.prev.line }
+            }
+            continue(k)
+        }
+    }
+    let slot = c.index16(n)
+    c.fns[idx].locals.push(Local { name: move name, depth: depth, is_const: is_const, is_captured: false, pending: false })
+    slot
+}
+
+@derive(Copy)
+priv enum VarLoc {
+    Local { slot: u16, is_const: bool, pending: bool },
+    Upval { slot: u16, is_const: bool, pending: bool },
+    NotFound,
+}
+
+priv fn Compiler.resolve_local_in(c: Compiler, fn_idx: u64, name: str) -> VarLoc {
+    let n = c.fns[fn_idx].locals.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break VarLoc.NotFound }
+        let k = i - 1u64
+        if c.fns[fn_idx].locals[k].name == name {
+            break VarLoc.Local { slot: k.to_u16(), is_const: c.fns[fn_idx].locals[k].is_const, pending: c.fns[fn_idx].locals[k].pending }
+        }
+        continue(k)
+    }
+}
+
+priv fn Compiler.add_upval(mut c: Compiler, fn_idx: u64, is_local: bool, index: u16) -> u16 {
+    let n = c.fns[fn_idx].upvalues.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let u = c.fns[fn_idx].upvalues[i]
+        if u.is_local == is_local && u.index == index {
+            return i.to_u16()
+        }
+        continue(i + 1u64)
+    }
+    let slot = c.index16(n)
+    c.fns[fn_idx].upvalues.push(UpvalDesc { is_local: is_local, index: index })
+    slot
+}
+
+priv fn Compiler.resolve_upval_in(mut c: Compiler, fn_idx: u64, name: str) -> VarLoc {
+    if fn_idx == 0u64 {
+        return VarLoc.NotFound
+    }
+    let parent = fn_idx - 1u64
+    let loc = c.resolve_local_in(parent, name)
+    if loc is .Local { slot, is_const, pending } {
+        c.fns[parent].locals[slot.to_u64()].is_captured = true
+        let uv = c.add_upval(fn_idx, true, slot)
+        return VarLoc.Upval { slot: uv, is_const: is_const, pending: pending }
+    }
+    let up = c.resolve_upval_in(parent, name)
+    if up is .Upval { slot, is_const, pending } {
+        let uv = c.add_upval(fn_idx, false, slot)
+        return VarLoc.Upval { slot: uv, is_const: is_const, pending: pending }
+    }
+    VarLoc.NotFound
+}
+
+priv fn Compiler.resolve_var(mut c: Compiler, name: str) -> VarLoc {
+    let fi = c.cur_fn_idx()
+    let loc = c.resolve_local_in(fi, name)
+    if !(loc is .NotFound) { return loc }
+    c.resolve_upval_in(fi, name)
+}
+
+priv fn copy_depths(d: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = d.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push(d[i])
+        continue(i + 1u64)
+    }
+    out
+}
+
+// Looks ahead for `=>` without consuming tokens. The lexer is scanned in place and
+// then rewound, so lookahead never copies the whole source text.
+priv fn Compiler.is_arrow_params(mut c: Compiler) -> bool {
+    if c.cur.kind != TokKind.RParen && c.cur.kind != TokKind.Ident {
+        return false
+    }
+    let saved_pos = c.lx.pos
+    let saved_line = c.lx.line
+    let saved_depths = copy_depths(c.lx.tpl_depths)
+    let found = c.scan_arrow_ahead()
+    c.lx.pos = saved_pos
+    c.lx.line = saved_line
+    c.lx.tpl_depths = move saved_depths
+    found
+}
+
+priv fn Compiler.scan_arrow_ahead(mut c: Compiler) -> bool {
+    if c.cur.kind == TokKind.RParen {
+        let next = c.lx.next() catch { _ => return false }
+        return next.kind == TokKind.Arrow
+    }
+    let depth: u32 = 0
+    loop () {
+        let t = c.lx.next() catch { _ => break false }
+        if t.kind == TokKind.Eof { break false }
+        if t.kind == TokKind.LParen || t.kind == TokKind.LBracket || t.kind == TokKind.LBrace {
+            depth += 1u32
+            continue()
+        }
+        if t.kind == TokKind.RParen {
+            if depth == 0u32 {
+                let arr = c.lx.next() catch { _ => break false }
+                break arr.kind == TokKind.Arrow
+            }
+            depth -= 1u32
+            continue()
+        }
+        if t.kind == TokKind.RBracket || t.kind == TokKind.RBrace {
+            if depth == 0u32 { break false }
+            depth -= 1u32
+            continue()
+        }
+        continue()
+    }
+}
+
+// Compile parameter list (with optional = default) and body directly into a new FnState
+priv fn Compiler.compile_fn_params_and_body(
+    mut c: Compiler,
+    move name: str,
+    expect_arrow: bool,
+) fails { EsError } {
+    c.fns.push(FnState.new(move name, 0u16))
+    c.begin_scope()
+    let arity: u16 = 0
+    let params: Vec<ParamDefault> = []
+    let any_default = false
+    if !c.check(TokKind.RParen) {
+        loop () {
+            c.expect(TokKind.Ident, "expected parameter name")?
+            let pname = c.prev.text.clone()
+            let slot = c.declare_local(move pname, false)?
+            arity += 1u16
+            let def_expr: Option<SavedExpr> = if c.eat(TokKind.Eq)? {
+                any_default = true
+                .Some(c.capture_default_expr(TokKind.RParen)?)
+            } else {
+                .None
+            }
+            params.push(ParamDefault { slot: slot, default_expr: move def_expr })
+            if c.eat(TokKind.Comma)? {
+                if c.check(TokKind.RParen) { break }
+                continue()
+            }
+            break
+        }
+    }
+    // Parameters initialize left to right. When any has a default, every
+    // parameter starts uninitialized, arguments are kept in hidden locals, and
+    // each parameter takes its argument (or default) in turn.
+    if any_default {
+        let fidxp = c.cur_fn_idx()
+        for p in params { c.fns[fidxp].locals[p.slot.to_u64()].pending = true }
+        for p in params { c.emit_op_u16(OP_GET_LOCAL, p.slot) }
+        for _p in params { let _ = c.declare_local("", true)? }
+        for p in params {
+            c.emit_u8(OP_EMPTY)
+            c.emit_op_u16(OP_SET_LOCAL, p.slot)
+            c.emit_u8(OP_POP)
+        }
+        let fidx0 = c.cur_fn_idx()
+        let hidden_base = c.fns[fidx0].locals.len() - params.len()
+        loop (i: u64 = 0) {
+            if i >= params.len() { break }
+            let hs = c.index16(hidden_base + i)
+            c.emit_op_u16(OP_GET_LOCAL, hs)
+            if params[i].default_expr is .Some(se) {
+                let saved = SavedExpr { pos: se.pos, line: se.line, depths: copy_depths(se.depths), cur: clone_tok(se.cur), prev: clone_tok(se.prev) }
+                let skip = c.emit_jump(OP_JUMP_IF_NOT_UNDEF)
+                c.emit_u8(OP_POP)
+                c.compile_saved_expr(move saved)?
+                c.patch_jump(skip)?
+            }
+            c.emit_op_u16(OP_INIT_LOCAL, params[i].slot)
+            c.emit_u8(OP_POP)
+            c.mark_initialized(params[i].slot)
+            continue(i + 1u64)
+        }
+    }
+    let fidx = c.cur_fn_idx()
+    c.fns[fidx].arity = arity
+    c.expect(TokKind.RParen, "expected ')' after parameters")?
+    if expect_arrow { c.expect(TokKind.Arrow, "expected '=>'")? }
+    c.finish_fn(expect_arrow)?
+}
+
+// Compiles the body of the innermost function and emits its closure in the parent.
+priv fn Compiler.finish_fn(mut c: Compiler, may_expr: bool) fails { EsError } {
+    if may_expr && !c.check(TokKind.LBrace) {
+        c.parse_expr()?
+        c.emit_u8(OP_RETURN)
+    } else {
+        c.expect(TokKind.LBrace, "expected '{' before function body")?
+        c.hoist_scope(c.prev_end)?
+        loop () {
+            if c.check(TokKind.RBrace) || c.check(TokKind.Eof) { break }
+            c.parse_stmt()?
+            continue()
+        }
+        c.expect(TokKind.RBrace, "expected '}' after function body")?
+        c.emit_u8(OP_UNDEFINED)
+        c.emit_u8(OP_RETURN)
+    }
+    let finished = c.fns.pop() catch {
+        std.NotFound => fail EsError.Syntax { msg: "internal compiler stack underflow", line: c.prev.line }
+    }
+    let proto_id = c.index16(c.protos.len())
+    c.protos.push(Proto {
+        name: move finished.name,
+        arity: finished.arity,
+        proto_base: 0u32,
+        chunk: move finished.chunk,
+        upvalues: move finished.upvalues,
+    })
+    c.emit_op_u16(OP_CLOSURE, proto_id)
+}
+
+priv fn Compiler.compile_single_arrow(mut c: Compiler, move param: str) fails { EsError } {
+    c.fns.push(FnState.new("<arrow>", 1u16))
+    c.begin_scope()
+    let _ = c.declare_local(move param, false)?
+    c.finish_fn(true)?
+}
+
+priv fn infix_prec(k: TokKind) -> u8 {
+    match k {
+        .Question => PREC_TERNARY,
+        .QuestionQuestion => PREC_NULLISH,
+        .PipePipe => PREC_OR,
+        .AmpAmp => PREC_AND,
+        .EqEqEq => PREC_EQUALITY,
+        .BangEqEq => PREC_EQUALITY,
+        .Lt => PREC_COMP,
+        .LtEq => PREC_COMP,
+        .Gt => PREC_COMP,
+        .GtEq => PREC_COMP,
+        .Plus => PREC_TERM,
+        .Minus => PREC_TERM,
+        .Star => PREC_FACTOR,
+        .Slash => PREC_FACTOR,
+        .Percent => PREC_FACTOR,
+        .LParen => PREC_CALL,
+        .Dot => PREC_CALL,
+        .LBracket => PREC_CALL,
+        .QuestionDot => PREC_CALL,
+        _ => PREC_NONE,
+    }
+}
+
+priv fn is_assign_op(k: TokKind) -> bool {
+    k == TokKind.Eq || k == TokKind.PlusEq || k == TokKind.MinusEq || k == TokKind.StarEq || k == TokKind.SlashEq
+}
+
+priv fn compound_op_code(k: TokKind) -> u8 {
+    match k {
+        .PlusEq => OP_ADD,
+        .MinusEq => OP_SUB,
+        .StarEq => OP_MUL,
+        _ => OP_DIV,
+    }
+}
+
+priv fn Compiler.parse_args(mut c: Compiler) -> u8 fails { EsError } {
+    let argc: u64 = 0
+    if !c.check(TokKind.RParen) {
+        loop () {
+            c.parse_expr()?
+            argc += 1u64
+            if argc > 250u64 {
+                fail EsError.Syntax { msg: "too many function arguments", line: c.cur.line }
+            }
+            if c.eat(TokKind.Comma)? {
+                if c.check(TokKind.RParen) { break }
+                continue()
+            }
+            break
+        }
+    }
+    c.expect(TokKind.RParen, "expected ')' after arguments")?
+    argc.to_u8()
+}
+
+priv fn Compiler.parse_prefix(mut c: Compiler, can_assign: bool) fails { EsError } {
+    c.advance()?
+    let kind = c.prev.kind
+    let line = c.prev.line
+
+    if kind == TokKind.Num {
+        let cid = c.add_num_const(c.prev.num)
+        c.emit_op_u16(OP_CONST, cid)
+        return
+    }
+    if kind == TokKind.Str || kind == TokKind.TplSimple {
+        let cid = c.add_str_const(c.prev.text.clone())
+        c.emit_op_u16(OP_CONST, cid)
+        return
+    }
+    if kind == TokKind.TplHead {
+        let cid = c.add_str_const(c.prev.text.clone())
+        c.emit_op_u16(OP_CONST, cid)
+        loop () {
+            c.parse_expr()?
+            c.emit_u8(OP_CONCAT_STR)
+            if c.eat(TokKind.TplMid)? {
+                let mid = c.add_str_const(c.prev.text.clone())
+                c.emit_op_u16(OP_CONST, mid)
+                c.emit_u8(OP_CONCAT_STR)
+                continue()
+            }
+            if c.eat(TokKind.TplTail)? {
+                let tail = c.add_str_const(c.prev.text.clone())
+                c.emit_op_u16(OP_CONST, tail)
+                c.emit_u8(OP_CONCAT_STR)
+                break
+            }
+            fail EsError.Syntax { msg: "unterminated template literal interpolation", line: c.cur.line }
+        }
+        return
+    }
+    if kind == TokKind.KwTrue { c.emit_u8(OP_TRUE); return }
+    if kind == TokKind.KwFalse { c.emit_u8(OP_FALSE); return }
+    if kind == TokKind.KwNull { c.emit_u8(OP_NULL); return }
+    if kind == TokKind.KwUndefined { c.emit_u8(OP_UNDEFINED); return }
+
+    // Unary operators
+    if kind == TokKind.Bang {
+        c.parse_precedence(PREC_UNARY)?
+        c.emit_u8(OP_NOT)
+        return
+    }
+    if kind == TokKind.Minus {
+        c.parse_precedence(PREC_UNARY)?
+        c.emit_u8(OP_NEG)
+        return
+    }
+    if kind == TokKind.Plus {
+        c.parse_precedence(PREC_UNARY)?
+        c.emit_u8(OP_POS)
+        return
+    }
+    if kind == TokKind.KwTypeof {
+        c.parse_precedence(PREC_UNARY)?
+        c.emit_u8(OP_TYPEOF)
+        return
+    }
+
+    // Grouping or arrow function: () => ... / (a, b = 1) => ...
+    if kind == TokKind.LParen {
+        if c.is_arrow_params() {
+            c.compile_fn_params_and_body("<arrow>", true)?
+            return
+        }
+        c.parse_expr()?
+        c.expect(TokKind.RParen, "expected ')' after expression")?
+        return
+    }
+
+    // Array literal: [a, ...xs, b]
+    if kind == TokKind.LBracket {
+        c.emit_op_u16(OP_NEW_ARRAY, 0u16)
+        if !c.check(TokKind.RBracket) {
+            loop () {
+                if c.eat(TokKind.DotDotDot)? {
+                    c.parse_expr()?
+                    c.emit_u8(OP_ARRAY_SPREAD)
+                } else {
+                    c.parse_expr()?
+                    c.emit_u8(OP_ARRAY_APPEND)
+                }
+                if c.eat(TokKind.Comma)? {
+                    if c.check(TokKind.RBracket) { break }
+                    continue()
+                }
+                break
+            }
+        }
+        c.expect(TokKind.RBracket, "expected ']' after array literal")?
+        return
+    }
+
+    // Object literal: { ...a, b: 1, c, "k": 2 }
+    if kind == TokKind.LBrace {
+        c.emit_op_u16(OP_NEW_OBJECT, 0u16)
+        if !c.check(TokKind.RBrace) {
+            loop () {
+                if c.eat(TokKind.DotDotDot)? {
+                    c.parse_expr()?
+                    c.emit_u8(OP_OBJ_SPREAD)
+                } else {
+                    let key = ""
+                    let shorthand = false
+                    if c.eat(TokKind.Ident)? {
+                        key = c.prev.text.clone()
+                        if !c.check(TokKind.Colon) {
+                            shorthand = true
+                        }
+                    } else if c.eat(TokKind.Str)? {
+                        key = c.prev.text.clone()
+                    } else {
+                        fail EsError.Syntax { msg: "expected property name in object literal", line: c.cur.line }
+                    }
+                    let kcid = c.add_str_const(key.clone())
+                    c.emit_op_u16(OP_CONST, kcid)
+                    if shorthand {
+                        c.emit_var_get(key, c.prev.line)?
+                    } else {
+                        c.expect(TokKind.Colon, "expected ':' after property name")?
+                        c.parse_expr()?
+                    }
+                    c.emit_u8(OP_OBJ_PUT)
+                }
+                if c.eat(TokKind.Comma)? {
+                    if c.check(TokKind.RBrace) { break }
+                    continue()
+                }
+                break
+            }
+        }
+        c.expect(TokKind.RBrace, "expected '}' after object literal")?
+        return
+    }
+
+    // Function expression: function [name](a, b = 1) { ... }
+    if kind == TokKind.KwFunction {
+        let fname = "<fn>"
+        if c.eat(TokKind.Ident)? {
+            fname = c.prev.text.clone()
+        }
+        c.expect(TokKind.LParen, "expected '(' after function")?
+        c.compile_fn_params_and_body(move fname, false)?
+        return
+    }
+
+    // Identifier, single-param arrow (x => ...), or variable assignment
+    if kind == TokKind.Ident {
+        let name = c.prev.text.clone()
+        if c.eat(TokKind.Arrow)? {
+            c.compile_single_arrow(move name)?
+            return
+        }
+        if can_assign && is_assign_op(c.cur.kind) {
+            let op_kind = c.cur.kind
+            c.advance()?
+            let loc = c.resolve_var(name)
+            match loc {
+                .Local { slot, is_const, pending } => {
+                    if is_const {
+                        fail EsError.Syntax { msg: "cannot assign to const '$name'", line: line }
+                    }
+                    if op_kind == TokKind.Eq {
+                        c.parse_expr()?
+                    } else {
+                        c.emit_op_u16(if pending { OP_GET_LOCAL_TDZ } else { OP_GET_LOCAL }, slot)
+                        c.parse_expr()?
+                        c.emit_u8(compound_op_code(op_kind))
+                    }
+                    c.emit_op_u16(if pending { OP_SET_LOCAL_TDZ } else { OP_SET_LOCAL }, slot)
+                }
+                .Upval { slot, is_const, pending } => {
+                    if is_const {
+                        fail EsError.Syntax { msg: "cannot assign to const '$name'", line: line }
+                    }
+                    if op_kind == TokKind.Eq {
+                        c.parse_expr()?
+                    } else {
+                        c.emit_op_u16(if pending { OP_GET_UPVAL_TDZ } else { OP_GET_UPVAL }, slot)
+                        c.parse_expr()?
+                        c.emit_u8(compound_op_code(op_kind))
+                    }
+                    c.emit_op_u16(if pending { OP_SET_UPVAL_TDZ } else { OP_SET_UPVAL }, slot)
+                }
+                .NotFound => {
+                    fail EsError.Syntax { msg: "undeclared variable '$name'", line: line }
+                }
+            }
+            return
+        }
+        c.emit_var_get(name, line)?
+        return
+    }
+
+    fail EsError.Syntax { msg: "unexpected token in expression", line: line }
+}
+
+priv fn Compiler.emit_var_get(mut c: Compiler, name: str, line: u32) fails { EsError } {
+    let loc = c.resolve_var(name)
+    match loc {
+        .Local { slot, pending, .. } => c.emit_op_u16(if pending { OP_GET_LOCAL_TDZ } else { OP_GET_LOCAL }, slot),
+        .Upval { slot, pending, .. } => c.emit_op_u16(if pending { OP_GET_UPVAL_TDZ } else { OP_GET_UPVAL }, slot),
+        .NotFound => {
+            if name == "JSON" || name == "Object" || name == "Array" || name == "Math" {
+                let cid = c.add_str_const(name.clone())
+                c.emit_op_u16(OP_GET_GLOBAL, cid)
+            } else {
+                fail EsError.Syntax { msg: "undeclared identifier '$name'", line: line }
+            }
+        }
+    }
+}
+
+priv fn Compiler.parse_prop_name(mut c: Compiler) -> str fails { EsError } {
+    if c.cur.kind == TokKind.Ident || c.cur.text.len() > 0u64 {
+        c.advance()?
+        return c.prev.text.clone()
+    }
+    fail EsError.Syntax { msg: "expected property name", line: c.cur.line }
+}
+
+priv fn Compiler.parse_infix(mut c: Compiler, can_assign: bool) fails { EsError } {
+    c.advance()?
+    let op = c.prev.kind
+    let prec = infix_prec(op)
+
+    if op == TokKind.AmpAmp {
+        let end_jump = c.emit_jump(OP_JUMP_IF_FALSE)
+        c.emit_u8(OP_POP)
+        c.parse_precedence(prec + 1u8)?
+        c.patch_jump(end_jump)?
+        return
+    }
+    if op == TokKind.PipePipe {
+        let end_jump = c.emit_jump(OP_JUMP_IF_TRUE)
+        c.emit_u8(OP_POP)
+        c.parse_precedence(prec + 1u8)?
+        c.patch_jump(end_jump)?
+        return
+    }
+    if op == TokKind.QuestionQuestion {
+        let end_jump = c.emit_jump(OP_JUMP_IF_NOT_NULLISH)
+        c.emit_u8(OP_POP)
+        c.parse_precedence(prec + 1u8)?
+        c.patch_jump(end_jump)?
+        return
+    }
+    if op == TokKind.Question {
+        let else_jump = c.emit_jump(OP_JUMP_IF_FALSE)
+        c.emit_u8(OP_POP)
+        c.parse_expr()?
+        let end_jump = c.emit_jump(OP_JUMP)
+        c.patch_jump(else_jump)?
+        c.emit_u8(OP_POP)
+        c.expect(TokKind.Colon, "expected ':' in ternary expression")?
+        c.parse_precedence(PREC_TERNARY)?
+        c.patch_jump(end_jump)?
+        return
+    }
+    if op == TokKind.LParen {
+        let argc = c.parse_args()?
+        c.emit_u8(OP_CALL)
+        c.emit_u8(argc)
+        return
+    }
+    if op == TokKind.Dot {
+        let prop = c.parse_prop_name()?
+        let cid = c.add_str_const(move prop)
+        if c.eat(TokKind.LParen)? {
+            let argc = c.parse_args()?
+            c.emit_op_u16(OP_CALL_METHOD, cid)
+            c.emit_u8(argc)
+            return
+        }
+        if can_assign && is_assign_op(c.cur.kind) {
+            let ak = c.cur.kind
+            c.advance()?
+            if ak == TokKind.Eq {
+                c.parse_expr()?
+            } else {
+                c.emit_u8(OP_DUP)
+                c.emit_op_u16(OP_GET_PROP, cid)
+                c.parse_expr()?
+                c.emit_u8(compound_op_code(ak))
+            }
+            c.emit_op_u16(OP_SET_PROP, cid)
+            return
+        }
+        c.emit_op_u16(OP_GET_PROP, cid)
+        return
+    }
+    if op == TokKind.LBracket {
+        c.parse_expr()?
+        c.expect(TokKind.RBracket, "expected ']' after index")?
+        if can_assign && c.eat(TokKind.Eq)? {
+            c.parse_expr()?
+            c.emit_u8(OP_SET_INDEX)
+            return
+        }
+        c.emit_u8(OP_GET_INDEX)
+        return
+    }
+    if op == TokKind.QuestionDot {
+        let skip = c.emit_jump(OP_JUMP_IF_NULLISH)
+        if c.eat(TokKind.LBracket)? {
+            c.parse_expr()?
+            c.expect(TokKind.RBracket, "expected ']' after optional index")?
+            c.emit_u8(OP_GET_INDEX)
+        } else if c.eat(TokKind.LParen)? {
+            let argc = c.parse_args()?
+            c.emit_u8(OP_CALL)
+            c.emit_u8(argc)
+        } else {
+            let prop = c.parse_prop_name()?
+            let cid = c.add_str_const(move prop)
+            if c.eat(TokKind.LParen)? {
+                let argc = c.parse_args()?
+                c.emit_op_u16(OP_CALL_METHOD, cid)
+                c.emit_u8(argc)
+            } else {
+                c.emit_op_u16(OP_GET_PROP, cid)
+            }
+        }
+        loop () {
+            if c.eat(TokKind.Dot)? {
+                let p = c.parse_prop_name()?
+                let pcid = c.add_str_const(move p)
+                if c.eat(TokKind.LParen)? {
+                    let argc = c.parse_args()?
+                    c.emit_op_u16(OP_CALL_METHOD, pcid)
+                    c.emit_u8(argc)
+                } else {
+                    c.emit_op_u16(OP_GET_PROP, pcid)
+                }
+                continue()
+            }
+            if c.eat(TokKind.LBracket)? {
+                c.parse_expr()?
+                c.expect(TokKind.RBracket, "expected ']' after index")?
+                c.emit_u8(OP_GET_INDEX)
+                continue()
+            }
+            if c.eat(TokKind.LParen)? {
+                let argc = c.parse_args()?
+                c.emit_u8(OP_CALL)
+                c.emit_u8(argc)
+                continue()
+            }
+            break
+        }
+        c.patch_jump(skip)?
+        return
+    }
+
+    c.parse_precedence(prec + 1u8)?
+    match op {
+        .Plus => c.emit_u8(OP_ADD),
+        .Minus => c.emit_u8(OP_SUB),
+        .Star => c.emit_u8(OP_MUL),
+        .Slash => c.emit_u8(OP_DIV),
+        .Percent => c.emit_u8(OP_MOD),
+        .EqEqEq => c.emit_u8(OP_EQ),
+        .BangEqEq => c.emit_u8(OP_NEQ),
+        .Lt => c.emit_u8(OP_LT),
+        .LtEq => c.emit_u8(OP_LTE),
+        .Gt => c.emit_u8(OP_GT),
+        .GtEq => c.emit_u8(OP_GTE),
+        _ => fail EsError.Syntax { msg: "unknown binary operator", line: c.prev.line },
+    }
+}
+
+priv fn Compiler.parse_precedence(mut c: Compiler, min_prec: u8) fails { EsError } {
+    c.enter()?
+    let can_assign = min_prec <= PREC_ASSIGN
+    c.parse_prefix(can_assign)?
+    loop () {
+        let p = infix_prec(c.cur.kind)
+        if p < min_prec { break }
+        c.parse_infix(can_assign)?
+        continue()
+    }
+    c.nesting -= 1u32
+}
+
+priv fn Compiler.parse_expr(mut c: Compiler) fails { EsError } {
+    c.parse_precedence(PREC_ASSIGN)?
+}
+
+priv fn clone_tok(t: Token) -> Token {
+    Token { kind: t.kind, text: t.text.clone(), num: t.num, line: t.line }
+}
+
+priv fn Compiler.save_pos(c: Compiler) -> SavedExpr {
+    SavedExpr { pos: c.lx.pos, line: c.lx.line, depths: copy_depths(c.lx.tpl_depths), cur: clone_tok(c.cur), prev: clone_tok(c.prev) }
+}
+
+priv fn Compiler.restore_pos(mut c: Compiler, move saved: SavedExpr) {
+    c.lx.pos = saved.pos
+    c.lx.line = saved.line
+    c.lx.tpl_depths = move saved.depths
+    c.cur = move saved.cur
+    c.prev = move saved.prev
+}
+
+priv fn Compiler.capture_default_expr(mut c: Compiler, end_tok: TokKind) -> SavedExpr fails { EsError } {
+    let saved = c.save_pos()
+    let depth: u32 = 0
+    loop () {
+        if c.check(TokKind.Eof) {
+            fail EsError.Syntax { msg: "unterminated destructuring default", line: c.cur.line }
+        }
+        if depth == 0u32 && (c.check(TokKind.Comma) || c.check(end_tok) || c.check(TokKind.RParen) || c.check(TokKind.RBracket) || c.check(TokKind.RBrace)) {
+            break
+        }
+        let k = c.cur.kind
+        if k == TokKind.LParen || k == TokKind.LBracket || k == TokKind.LBrace || k == TokKind.TplHead {
+            depth += 1u32
+        } else if k == TokKind.TplTail || k == TokKind.RParen || k == TokKind.RBracket || k == TokKind.RBrace {
+            if depth > 0u32 { depth -= 1u32 }
+        }
+        c.advance()?
+        continue()
+    }
+    saved
+}
+
+priv fn Compiler.compile_saved_expr(mut c: Compiler, move saved: SavedExpr) fails { EsError } {
+    let resume = c.save_pos()
+    c.restore_pos(move saved)
+    c.parse_expr()?
+    if !c.check(TokKind.Comma) && !c.check(TokKind.RBrace) && !c.check(TokKind.RBracket) && !c.check(TokKind.RParen) {
+        fail EsError.Syntax { msg: "unexpected token in destructuring default", line: c.cur.line }
+    }
+    c.restore_pos(move resume)
+}
+
+// Declares each destructured binding, uninitialized, before the initializer runs.
+priv fn Compiler.declare_pattern(mut c: Compiler, mut items: Vec<DestructItem>, is_const: bool) fails { EsError } {
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        if !c.hoisted_here(items[i].alias) { c.emit_u8(OP_EMPTY) }
+        items[i].slot = c.declare_local(items[i].alias.clone(), is_const)?
+        continue(i + 1u64)
+    }
+}
+
+
+// Marks a binding initialized: later reads and writes need no dead-zone check.
+priv fn Compiler.mark_initialized(mut c: Compiler, slot: u16) {
+    let idx = c.cur_fn_idx()
+    c.fns[idx].locals[slot.to_u64()].pending = false
+}
+
+// True when 'name' is a hoisted binding of the current scope that its
+// declaration has not reached yet.
+priv fn Compiler.hoisted_here(c: Compiler, name: str) -> bool {
+    let idx = c.cur_fn_idx()
+    let depth = c.fns[idx].scope_depth
+    let n = c.fns[idx].locals.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break false }
+        let k = i - 1u64
+        if c.fns[idx].locals[k].depth < depth { break false }
+        if c.fns[idx].locals[k].name == name { break c.fns[idx].locals[k].pending }
+        continue(k)
+    }
+}
+
+priv fn Compiler.hoist_name(mut c: Compiler, move name: str) fails { EsError } {
+    c.emit_u8(OP_EMPTY)
+    let slot = c.declare_local(move name, false)?
+    let idx = c.cur_fn_idx()
+    c.fns[idx].locals[slot.to_u64()].pending = true
+}
+
+// ---------- Hoisting ----------
+//
+// Lexical bindings are in scope throughout their block, so each block's
+// let/const/import names must be known before the block is compiled. One pass
+// over the source collects them for every brace group at once.
+
+priv const NO_HOIST: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+// A hoisted name as a span of the source, linked to the next in its group.
+@derive(Copy)
+priv struct HoistName {
+    start: u64,
+    end: u64,
+    next: u64,
+}
+
+// A brace group, keyed by the source offset just past its '{' (0 at top level).
+@derive(Copy)
+priv struct HoistGroup {
+    key: u64,
+    head: u64 = 0xFFFFFFFFFFFFFFFFu64,
+    tail: u64 = 0xFFFFFFFFFFFFFFFFu64,
+    mute: u64 = 0, // while scanning: keywords before this offset are skipped
+}
+
+priv struct HoistIndex {
+    groups: Vec<HoistGroup> = [], // ascending by key
+    names: Vec<HoistName> = [],
+    cursor: u64 = 0,
+}
+
+priv fn HoistIndex.add(mut ix: HoistIndex, g: u64, start: u64, end: u64) {
+    let at = ix.names.len()
+    ix.names.push(HoistName { start: start, end: end, next: NO_HOIST })
+    let tail = ix.groups[g].tail
+    if tail == NO_HOIST { ix.groups[g].head = at } else { ix.names[tail].next = at }
+    ix.groups[g].tail = at
+}
+
+// First name of the group with this key. Groups are mostly entered in order.
+priv fn HoistIndex.first(mut ix: HoistIndex, key: u64) -> u64 {
+    let n = ix.groups.len()
+    let i = ix.cursor
+    if i < n && ix.groups[i].key <= key {
+        while i < n && ix.groups[i].key < key { i += 1u64 }
+    } else {
+        let hi = n
+        i = 0u64
+        while i < hi {
+            let mid = (i + hi) / 2u64
+            if ix.groups[mid].key < key { i = mid + 1u64 } else { hi = mid }
+        }
+    }
+    if i >= n || ix.groups[i].key != key { return NO_HOIST }
+    ix.cursor = i
+    ix.groups[i].head
+}
+priv fn word_end(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let i = start + 1u64
+    while i < n && is_alnum(bytes[i]) { i += 1u64 }
+    i
+}
+
+// Offset of the next token at or after 'from', or NO_HOIST in an open comment.
+priv fn skip_trivia(bytes: [u8], from: u64) -> u64 {
+    let n = bytes.len()
+    let i = from
+    while i < n {
+        let b = bytes[i]
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            i += 1u64
+        } else if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && bytes[i] != '\n' { i += 1u64 }
+        } else if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(bytes[i] == '*' && bytes[i + 1u64] == '/') { i += 1u64 }
+            if i + 1u64 >= n { return NO_HOIST }
+            i += 2u64
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+// End of the string or template chunk opened at 'open' (a quote, a backtick,
+// or the '}' that resumes a template), or NO_HOIST if it does not lex.
+priv fn skip_literal(bytes: [u8], mut lx: Lexer, open: u64, quote: u8) -> u64 {
+    let n = bytes.len()
+    let i = open + 1u64
+    while i < n {
+        let b = bytes[i]
+        if b == quote { return i + 1u64 }
+        if b == '\\' {
+            if i + 1u64 >= n { return NO_HOIST }
+            let e = bytes[i + 1u64]
+            if is_digit(e) || e == 'x' || e == 'u' {
+                // Leave numeric escapes to the real lexer.
+                lx.pos = open
+                lx.tpl_depths.clear()
+                if bytes[open] == '}' { lx.tpl_depths.push(0u32) }
+                let _ = lx.next() catch { _ => return NO_HOIST }
+                return lx.pos
+            }
+            i += 2u64
+            continue
+        }
+        if quote == 96u8 {
+            if b == '$' && i + 1u64 < n && bytes[i + 1u64] == '{' { return i + 2u64 }
+        } else if b == '\n' {
+            return NO_HOIST
+        }
+        i += 1u64
+    }
+    NO_HOIST
+}
+
+// Reads the names of a destructuring pattern after its opening bracket.
+// Returns the offset just past the pattern.
+priv fn HoistIndex.read_pattern(mut ix: HoistIndex, g: u64, mut lx: Lexer, object: bool) -> u64 {
+    let close = if object { TokKind.RBrace } else { TokKind.RBracket }
+    let inner: u32 = 0
+    let want = true
+    lx.tpl_depths.clear()
+    loop () {
+        let before = lx.pos
+        let tok = lx.next() catch { _ => return before }
+        let t = tok.kind
+        if t == TokKind.Eof { return before }
+        if inner == 0u32 && t == close { return lx.pos }
+        if t == TokKind.LParen || t == TokKind.LBracket || t == TokKind.LBrace || t == TokKind.TplHead { inner += 1u32 }
+        else if t == TokKind.TplTail || t == TokKind.RParen || t == TokKind.RBracket || t == TokKind.RBrace {
+            if inner == 0u32 { return before }
+            inner -= 1u32
+        }
+        else if inner == 0u32 && t == TokKind.Comma { want = true }
+        else if inner == 0u32 && t == TokKind.Eq { want = false }
+        else if inner == 0u32 && t == TokKind.Colon && object { want = true }
+        else if inner == 0u32 && t == TokKind.Ident && want {
+            ix.add(g, lx.pos - tok.text.len(), lx.pos)
+            want = false
+        }
+        continue()
+    }
+}
+
+// Reads the names of an import clause after its '{'. Returns the offset just past '}'.
+priv fn HoistIndex.read_import(mut ix: HoistIndex, g: u64, mut lx: Lexer) -> u64 {
+    let last = NO_HOIST
+    lx.tpl_depths.clear()
+    loop () {
+        let before = lx.pos
+        let tok = lx.next() catch { _ => return before }
+        let t = tok.kind
+        if t == TokKind.RBrace { return lx.pos }
+        if t == TokKind.Eof || t == TokKind.LBrace { return before }
+        if t == TokKind.Ident {
+            last = ix.names.len()
+            ix.add(g, lx.pos - tok.text.len(), lx.pos)
+        } else if t == TokKind.KwAs {
+            let alias = lx.next() catch { _ => return before }
+            if alias.kind == TokKind.Ident {
+                let start = lx.pos - alias.text.len()
+                if last != NO_HOIST {
+                    ix.names[last].start = start
+                    ix.names[last].end = lx.pos
+                    last = NO_HOIST
+                } else {
+                    ix.add(g, start, lx.pos)
+                }
+            } else if alias.kind == TokKind.RBrace {
+                return lx.pos
+            }
+        }
+        continue()
+    }
+}
+
+// Classifies a word: 'd' let or const, 'f' for, 'i' import, 0 anything else.
+priv fn decl_keyword(src: str, bytes: [u8], s: u64, e: u64) -> u8 {
+    let b = bytes[s]
+    let len = e - s
+    if !((len == 3u64 && (b == 'l' || b == 'f')) || (len == 5u64 && b == 'c') || (len == 6u64 && b == 'i')) { return 0u8 }
+    match src[s..e] {
+        "let" => 'd',
+        "const" => 'd',
+        "for" => 'f',
+        "import" => 'i',
+        _ => 0u8,
+    }
+}
+
+priv fn is_plain_punct(b: u8) -> bool {
+    match b {
+        '[' => true, ']' => true, ',' => true, '.' => true, ':' => true, ';' => true,
+        '?' => true, '<' => true, '>' => true, '+' => true, '-' => true, '*' => true,
+        '%' => true, '\t' => true, '\r' => true,
+        _ => is_digit(b),
+    }
+}
+
+// Collects every group's hoisted names. Returns false at a byte the lexer
+// would reject, so the caller can report that error.
+priv fn HoistIndex.scan(mut ix: HoistIndex, src: str, mut lx: Lexer) -> bool {
+    let bytes: [u8] = src
+    let n = bytes.len()
+    ix.groups.push(HoistGroup { key: 0u64 })
+    let open: Vec<u64> = [0u64]
+    let tpls: Vec<u64> = []        // nesting at which each template substitution opened
+    let fors: Vec<(u64, u64)> = [] // (group, paren level) of each for head being skipped
+    let level = n + 1u64           // paren balance, offset so it stays positive
+    let g: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == ' ' || b == '\n' { i += 1u64; continue }
+        if is_alpha(b) {
+            let end = word_end(bytes, i)
+            let kw = decl_keyword(src, bytes, i, end)
+            if kw != 0u8 && i >= ix.groups[g].mute {
+                if kw == 'f' {
+                    // A for head's variable belongs to the loop's own scope.
+                    fors.push((g, level))
+                    ix.groups[g].mute = NO_HOIST
+                } else {
+                    let s = skip_trivia(bytes, end)
+                    if s == NO_HOIST { return false }
+                    let c = if s < n { bytes[s] } else { 0u8 }
+                    if kw == 'i' {
+                        if c == '{' {
+                            lx.pos = s + 1u64
+                            let stop = ix.read_import(g, mut lx)
+                            ix.groups[g].mute = stop
+                        }
+                    } else if is_alpha(c) {
+                        let e = word_end(bytes, s)
+                        if keyword_kind(src[s..e]) == TokKind.Ident {
+                            ix.add(g, s, e)
+                            i = e
+                            continue
+                        }
+                    } else if c == '{' || c == '[' {
+                        lx.pos = s + 1u64
+                        let stop = ix.read_pattern(g, mut lx, c == '{')
+                        ix.groups[g].mute = stop
+                    }
+                }
+            }
+            i = end
+            continue
+        }
+        i += 1u64
+        if is_plain_punct(b) { continue }
+        if b == '(' { level += 1u64; continue }
+        if b == ')' {
+            level -= 1u64
+            while fors.len() > 0u64 && level <= fors[fors.len() - 1u64].1 {
+                let f = fors.pop() ?? (0u64, 0u64)
+                ix.groups[f.0].mute = 0u64
+            }
+            continue
+        }
+        if b == '{' {
+            g = ix.groups.len()
+            ix.groups.push(HoistGroup { key: i })
+            open.push(g)
+            continue
+        }
+        let quote = b
+        if b == '}' {
+            if tpls.len() == 0u64 || tpls[tpls.len() - 1u64] != open.len() {
+                if open.len() == 1u64 { return true }
+                if fors.len() > 0u64 && fors[fors.len() - 1u64].0 == g { let _ = fors.pop() ?? (0u64, 0u64) }
+                let _ = open.pop() ?? 0u64
+                g = open[open.len() - 1u64]
+                continue
+            }
+            let _ = tpls.pop() ?? 0u64
+            quote = 96u8
+        }
+        if quote == '"' || quote == 39u8 || quote == 96u8 {
+            i = skip_literal(bytes, mut lx, i - 1u64, quote)
+            if i == NO_HOIST { return false }
+            if quote == 96u8 && bytes[i - 1u64] == '{' { tpls.push(open.len()) }
+            continue
+        }
+        if b == '/' {
+            let e = skip_trivia(bytes, i - 1u64)
+            if e == NO_HOIST { return false }
+            if e > i { i = e }
+            continue
+        }
+        if b == '=' || b == '!' {
+            if i < n && bytes[i] == '=' {
+                if i + 1u64 >= n || bytes[i + 1u64] != '=' { return false }
+                i += 2u64
+            }
+            continue
+        }
+        if (b == '&' || b == '|') && i < n && bytes[i] == b { i += 1u64; continue }
+        return false
+    }
+    true
+}
+
+// Reserves a slot, uninitialized, for each name the scope opened at 'key' declares.
+priv fn Compiler.hoist_scope(mut c: Compiler, key: u64) fails { EsError } {
+    let at = c.hoists.first(key)
+    while at != NO_HOIST {
+        let h = c.hoists.names[at]
+        c.hoist_name(c.lx.src[h.start..h.end].clone())?
+        at = h.next
+    }
+}
+
+priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool) fails { EsError } {
+    // Object destructuring: const { email, tier: t = "standard" } = expr
+    if c.eat(TokKind.LBrace)? {
+        let items: Vec<DestructItem> = []
+        if !c.check(TokKind.RBrace) {
+            loop () {
+                c.expect(TokKind.Ident, "expected property name in destructuring")?
+                let prop = c.prev.text.clone()
+                let alias = prop.clone()
+                if c.eat(TokKind.Colon)? {
+                    c.expect(TokKind.Ident, "expected alias name after ':'")?
+                    alias = c.prev.text.clone()
+                }
+                let def_expr: Option<SavedExpr> = if c.eat(TokKind.Eq)? {
+                    .Some(c.capture_default_expr(TokKind.RBrace)?)
+                } else {
+                    .None
+                }
+                let has_def = def_expr.is_some()
+                items.push(DestructItem { prop: move prop, alias: move alias, has_default: has_def, default_expr: move def_expr, slot: 0u16 })
+                if c.eat(TokKind.Comma)? {
+                    if c.check(TokKind.RBrace) { break }
+                    continue()
+                }
+                break
+            }
+        }
+        c.expect(TokKind.RBrace, "expected '}' in object destructuring")?
+        c.expect(TokKind.Eq, "expected '=' in destructuring declaration")?
+        c.declare_pattern(mut items, is_const)?
+        c.parse_expr()?
+        let _ = c.eat(TokKind.Semi)?
+        let tmp_slot = c.declare_local("", true)?
+        let n = items.len()
+        items.reverse()
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            let item = items.pop() catch { std.NotFound => break }
+            c.emit_op_u16(OP_GET_LOCAL, tmp_slot)
+            let pcid = c.add_str_const(move item.prop)
+            c.emit_op_u16(OP_GET_PROP, pcid)
+            if item.default_expr is .Some(se) {
+                let skip = c.emit_jump(OP_JUMP_IF_NOT_UNDEF)
+                c.emit_u8(OP_POP)
+                c.compile_saved_expr(move se)?
+                c.patch_jump(skip)?
+            }
+            let slot = item.slot
+            c.emit_op_u16(OP_INIT_LOCAL, slot)
+            c.emit_u8(OP_POP)
+            c.mark_initialized(slot)
+            if do_export {
+                let ecid = c.add_str_const(move item.alias)
+                c.emit_op_u16(OP_GET_LOCAL, slot)
+                c.emit_op_u16(OP_EXPORT, ecid)
+            }
+            continue(i + 1u64)
+        }
+        return
+    }
+
+    // Array destructuring: const [first, second = 0] = expr
+    if c.eat(TokKind.LBracket)? {
+        let items: Vec<DestructItem> = []
+        if !c.check(TokKind.RBracket) {
+            loop () {
+                c.expect(TokKind.Ident, "expected variable name in array destructuring")?
+                let alias = c.prev.text.clone()
+                let def_expr: Option<SavedExpr> = if c.eat(TokKind.Eq)? {
+                    .Some(c.capture_default_expr(TokKind.RBracket)?)
+                } else {
+                    .None
+                }
+                let has_def = def_expr.is_some()
+                items.push(DestructItem { prop: "", alias: move alias, has_default: has_def, default_expr: move def_expr, slot: 0u16 })
+                if c.eat(TokKind.Comma)? {
+                    if c.check(TokKind.RBracket) { break }
+                    continue()
+                }
+                break
+            }
+        }
+        c.expect(TokKind.RBracket, "expected ']' in array destructuring")?
+        c.expect(TokKind.Eq, "expected '=' in array destructuring")?
+        c.declare_pattern(mut items, is_const)?
+        c.parse_expr()?
+        let _ = c.eat(TokKind.Semi)?
+        let tmp_slot = c.declare_local("", true)?
+        let n = items.len()
+        items.reverse()
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            let item = items.pop() catch { std.NotFound => break }
+            c.emit_op_u16(OP_GET_LOCAL, tmp_slot)
+            let icid = c.add_num_const(i.to_f64())
+            c.emit_op_u16(OP_CONST, icid)
+            c.emit_u8(OP_GET_INDEX)
+            if item.default_expr is .Some(se) {
+                let skip = c.emit_jump(OP_JUMP_IF_NOT_UNDEF)
+                c.emit_u8(OP_POP)
+                c.compile_saved_expr(move se)?
+                c.patch_jump(skip)?
+            }
+            let slot = item.slot
+            c.emit_op_u16(OP_INIT_LOCAL, slot)
+            c.emit_u8(OP_POP)
+            c.mark_initialized(slot)
+            if do_export {
+                let ecid = c.add_str_const(move item.alias)
+                c.emit_op_u16(OP_GET_LOCAL, slot)
+                c.emit_op_u16(OP_EXPORT, ecid)
+            }
+            continue(i + 1u64)
+        }
+        return
+    }
+
+    c.expect(TokKind.Ident, "expected variable name")?
+    let name = c.prev.text.clone()
+    // The binding exists, uninitialized, while its initializer runs, so a
+    // closure there can capture it; reading it before initialization fails.
+    // Scope hoisting usually reserves the slot already.
+    let fresh = !c.hoisted_here(name)
+    if fresh { c.emit_u8(OP_EMPTY) }
+    let slot = c.declare_local(name.clone(), is_const)?
+    if c.eat(TokKind.Eq)? {
+        c.parse_expr()?
+    } else if is_const {
+        fail EsError.Syntax { msg: "const '$name' must be initialized", line: c.prev.line }
+    } else {
+        c.emit_u8(OP_UNDEFINED)
+    }
+    c.emit_op_u16(OP_INIT_LOCAL, slot)
+    c.emit_u8(OP_POP)
+    c.mark_initialized(slot)
+    let _ = c.eat(TokKind.Semi)?
+    if do_export {
+        let cid = c.add_str_const(move name)
+        c.emit_op_u16(OP_GET_LOCAL, slot)
+        c.emit_op_u16(OP_EXPORT, cid)
+    }
+}
+
+priv fn Compiler.parse_fn_decl(mut c: Compiler, do_export: bool) fails { EsError } {
+    c.expect(TokKind.Ident, "expected function name")?
+    let name = c.prev.text.clone()
+    c.emit_u8(OP_UNDEFINED)
+    let slot = c.declare_local(name.clone(), false)?
+    c.expect(TokKind.LParen, "expected '(' after function name")?
+    c.compile_fn_params_and_body(name.clone(), false)?
+    c.emit_op_u16(OP_SET_LOCAL, slot)
+    c.emit_u8(OP_POP)
+    if do_export {
+        let cid = c.add_str_const(move name)
+        c.emit_op_u16(OP_GET_LOCAL, slot)
+        c.emit_op_u16(OP_EXPORT, cid)
+    }
+}
+
+// As in ES, import and export are only valid at the top level of a module.
+priv fn Compiler.expect_top_level(c: Compiler) fails { EsError } {
+    if c.fns.len() != 1u64 || c.fns[0].scope_depth != 0u32 {
+        fail EsError.Syntax { msg: "'${c.prev.text}' is only allowed at the top level of a module", line: c.prev.line }
+    }
+}
+
+// Reads an optional ES attributes clause: with { key: "value", ... }
+priv fn Compiler.parse_import_attrs(mut c: Compiler) -> Vec<(str, str)> fails { EsError } {
+    let attrs: Vec<(str, str)> = []
+    if !c.check(TokKind.Ident) || c.cur.text != "with" { return attrs }
+    c.advance()?
+    c.expect(TokKind.LBrace, "expected '{' after 'with'")?
+    while !c.check(TokKind.RBrace) {
+        if !c.check(TokKind.Str) && !c.cur.is_name() {
+            fail EsError.Syntax { msg: "expected import attribute name", line: c.cur.line }
+        }
+        c.advance()?
+        let key = c.prev.text.clone()
+        for i in 0..attrs.len() {
+            if attrs[i].0 == key { fail EsError.Syntax { msg: "duplicate import attribute '$key'", line: c.prev.line } }
+        }
+        c.expect(TokKind.Colon, "expected ':' after import attribute name")?
+        c.expect(TokKind.Str, "import attribute value must be a string literal")?
+        attrs.push((move key, c.prev.text.clone()))
+        if !c.eat(TokKind.Comma)? { break }
+    }
+    c.expect(TokKind.RBrace, "expected '}' after import attributes")?
+    attrs
+}
+
+priv fn Compiler.emit_count(mut c: Compiler, n: u64) {
+    let cid = c.index16(n)
+    c.emit_u16(cid)
+}
+
+priv fn Compiler.emit_str(mut c: Compiler, move s: str) {
+    let cid = c.add_str_const(move s)
+    c.emit_u16(cid)
+}
+
+// One OP_IMPORT per statement: module, attribute count, (key, value)*, symbol count, symbol*.
+priv fn Compiler.parse_import(mut c: Compiler) fails { EsError } {
+    c.expect_top_level()?
+    c.expect(TokKind.LBrace, "expected '{' in import statement")?
+    let imported_names: Vec<str> = []
+    let local_names: Vec<str> = []
+    if !c.check(TokKind.RBrace) {
+        loop () {
+            c.expect(TokKind.Ident, "expected imported symbol name")?
+            let sym = c.prev.text.clone()
+            let alias = sym.clone()
+            if c.eat(TokKind.KwAs)? {
+                c.expect(TokKind.Ident, "expected alias after 'as'")?
+                alias = c.prev.text.clone()
+            }
+            imported_names.push(move sym)
+            local_names.push(move alias)
+            if c.eat(TokKind.Comma)? {
+                if c.check(TokKind.RBrace) { break }
+                continue()
+            }
+            break
+        }
+    }
+    c.expect(TokKind.RBrace, "expected '}' in import statement")?
+    c.expect(TokKind.KwFrom, "expected 'from' in import statement")?
+    c.expect(TokKind.Str, "expected module path string after 'from'")?
+    let mod_name = c.prev.text.clone()
+    let attrs = c.parse_import_attrs()?
+    let _ = c.eat(TokKind.Semi)?
+
+    c.emit_u8(OP_IMPORT)
+    c.emit_str(move mod_name)
+    c.emit_count(attrs.len())
+    for i in 0..attrs.len() {
+        c.emit_str(attrs[i].0.clone())
+        c.emit_str(attrs[i].1.clone())
+    }
+    c.emit_count(imported_names.len())
+    for i in 0..imported_names.len() {
+        c.emit_str(imported_names[i].clone())
+    }
+    // The import pushes its values in order, so hoisted slots, which sit below
+    // them, are filled from the last value down.
+    let n_imp = imported_names.len()
+    loop (j: u64 = 0) {
+        if j >= n_imp { break }
+        let i = n_imp - 1u64 - j
+        if c.hoisted_here(local_names[i]) {
+            let islot = c.declare_local(local_names[i].clone(), true)?
+            c.emit_op_u16(OP_INIT_LOCAL, islot)
+            c.emit_u8(OP_POP)
+            c.mark_initialized(islot)
+        } else {
+            let _ = c.declare_local(local_names[i].clone(), true)?
+        }
+        continue(j + 1u64)
+    }
+}
+
+priv fn Compiler.parse_export(mut c: Compiler) fails { EsError } {
+    c.expect_top_level()?
+    if c.eat(TokKind.KwConst)? {
+        c.parse_var_decl(true, true)?
+        return
+    }
+    if c.eat(TokKind.KwLet)? {
+        c.parse_var_decl(false, true)?
+        return
+    }
+    if c.eat(TokKind.KwFunction)? {
+        c.parse_fn_decl(true)?
+        return
+    }
+    if c.eat(TokKind.LBrace)? {
+        if !c.check(TokKind.RBrace) {
+            loop () {
+                c.expect(TokKind.Ident, "expected export name")?
+                let local_name = c.prev.text.clone()
+                let exp_name = local_name.clone()
+                if c.eat(TokKind.KwAs)? {
+                    c.expect(TokKind.Ident, "expected export alias after 'as'")?
+                    exp_name = c.prev.text.clone()
+                }
+                c.emit_var_get(local_name, c.prev.line)?
+                let cid = c.add_str_const(move exp_name)
+                c.emit_op_u16(OP_EXPORT, cid)
+                if c.eat(TokKind.Comma)? {
+                    if c.check(TokKind.RBrace) { break }
+                    continue()
+                }
+                break
+            }
+        }
+        c.expect(TokKind.RBrace, "expected '}' in export list")?
+        let _ = c.eat(TokKind.Semi)?
+        return
+    }
+    fail EsError.Syntax { msg: "expected const, let, function, or '{' after export", line: c.cur.line }
+}
+
+priv fn Compiler.parse_block(mut c: Compiler) fails { EsError } {
+    c.begin_scope()
+    c.hoist_scope(c.prev_end)?
+    loop () {
+        if c.check(TokKind.RBrace) || c.check(TokKind.Eof) { break }
+        c.parse_stmt()?
+        continue()
+    }
+    c.expect(TokKind.RBrace, "expected '}' after block")?
+    c.end_scope()
+}
+
+priv fn Compiler.parse_stmt(mut c: Compiler) fails { EsError } {
+    c.enter()?
+    c.stmt_inner()?
+    c.nesting -= 1u32
+}
+
+// Body of an if or loop: ES does not allow a bare declaration here.
+priv fn Compiler.parse_body(mut c: Compiler) fails { EsError } {
+    let k = c.cur.kind
+    if k == TokKind.KwConst || k == TokKind.KwLet || k == TokKind.KwFunction || k == TokKind.KwImport || k == TokKind.KwExport {
+        fail EsError.Syntax { msg: "'${c.cur.text}' declaration must be inside a block here", line: c.cur.line }
+    }
+    c.parse_stmt()?
+}
+
+// Drops the try handlers opened inside the innermost loop before leaving it.
+priv fn Compiler.leave_tries(mut c: Compiler) {
+    let fi = c.cur_fn_idx()
+    let ln = c.fns[fi].loops.len()
+    for _i in c.fns[fi].loops[ln - 1u64].try_depth..c.fns[fi].try_depth { c.emit_u8(OP_POP_TRY) }
+}
+
+priv fn Compiler.stmt_inner(mut c: Compiler) fails { EsError } {
+    if c.eat(TokKind.Semi)? { return }
+    if c.eat(TokKind.KwImport)? { c.parse_import()?; return }
+    if c.eat(TokKind.KwExport)? { c.parse_export()?; return }
+    if c.eat(TokKind.KwConst)? { c.parse_var_decl(true, false)?; return }
+    if c.eat(TokKind.KwLet)? { c.parse_var_decl(false, false)?; return }
+    if c.eat(TokKind.KwFunction)? { c.parse_fn_decl(false)?; return }
+    if c.eat(TokKind.LBrace)? { c.parse_block()?; return }
+
+    // break
+    if c.eat(TokKind.KwBreak)? {
+        let _ = c.eat(TokKind.Semi)?
+        let fi = c.cur_fn_idx()
+        let ln = c.fns[fi].loops.len()
+        if ln == 0u64 {
+            fail EsError.Syntax { msg: "'break' outside of loop", line: c.prev.line }
+        }
+        let target_depth = c.fns[fi].loops[ln - 1u64].scope_depth
+        c.leave_tries()
+        c.unwind_to_depth(target_depth)
+        let j = c.emit_jump(OP_JUMP)
+        c.fns[fi].loops[ln - 1u64].break_jumps.push(j)
+        return
+    }
+
+    // continue
+    if c.eat(TokKind.KwContinue)? {
+        let _ = c.eat(TokKind.Semi)?
+        let fi = c.cur_fn_idx()
+        let ln = c.fns[fi].loops.len()
+        if ln == 0u64 {
+            fail EsError.Syntax { msg: "'continue' outside of loop", line: c.prev.line }
+        }
+        let target_depth = c.fns[fi].loops[ln - 1u64].scope_depth
+        let is_for = c.fns[fi].loops[ln - 1u64].is_for_of
+        let ctarget = c.fns[fi].loops[ln - 1u64].continue_target
+        c.leave_tries()
+        c.unwind_to_depth(target_depth)
+        if is_for {
+            let j = c.emit_jump(OP_JUMP)
+            c.fns[fi].loops[ln - 1u64].continue_jumps.push(j)
+        } else {
+            c.emit_loop(ctarget)?
+        }
+        return
+    }
+
+    // if (cond) then [else alt]
+    if c.eat(TokKind.KwIf)? {
+        c.expect(TokKind.LParen, "expected '(' after 'if'")?
+        c.parse_expr()?
+        c.expect(TokKind.RParen, "expected ')' after condition")?
+        let then_jump = c.emit_jump(OP_JUMP_IF_FALSE)
+        c.emit_u8(OP_POP)
+        c.parse_body()?
+        let else_jump = c.emit_jump(OP_JUMP)
+        c.patch_jump(then_jump)?
+        c.emit_u8(OP_POP)
+        if c.eat(TokKind.KwElse)? {
+            c.parse_body()?
+        }
+        c.patch_jump(else_jump)?
+        return
+    }
+
+    // while (cond) body
+    if c.eat(TokKind.KwWhile)? {
+        let fi = c.cur_fn_idx()
+        let loop_start = c.fns[fi].chunk.code.len()
+        let base_depth = c.fns[fi].scope_depth
+        c.expect(TokKind.LParen, "expected '(' after 'while'")?
+        c.parse_expr()?
+        c.expect(TokKind.RParen, "expected ')' after while condition")?
+        let exit_jump = c.emit_jump(OP_JUMP_IF_FALSE)
+        c.emit_u8(OP_POP)
+        c.fns[fi].loops.push(LoopCtx {
+            scope_depth: base_depth,
+            continue_target: loop_start,
+            is_for_of: false,
+            try_depth: c.fns[fi].try_depth,
+            continue_jumps: [],
+            break_jumps: [],
+        })
+        c.parse_body()?
+        let lctx = c.fns[fi].loops.pop() catch {
+            std.NotFound => fail EsError.Syntax { msg: "internal loop stack error", line: c.prev.line }
+        }
+        c.emit_loop(loop_start)?
+        c.patch_jump(exit_jump)?
+        c.emit_u8(OP_POP)
+        let bn = lctx.break_jumps.len()
+        loop (i: u64 = 0) {
+            if i >= bn { break }
+            c.patch_jump(lctx.break_jumps[i])?
+            continue(i + 1u64)
+        }
+        return
+    }
+
+    // for (const/let x of iterable) body
+    if c.eat(TokKind.KwFor)? {
+        c.begin_scope()
+        c.expect(TokKind.LParen, "expected '(' after 'for'")?
+        let is_const = if c.eat(TokKind.KwConst)? {
+            true
+        } else if c.eat(TokKind.KwLet)? {
+            false
+        } else {
+            fail EsError.Syntax { msg: "expected 'const' or 'let' in for..of", line: c.cur.line }
+        }
+        c.expect(TokKind.Ident, "expected loop variable name")?
+        let var_name = c.prev.text.clone()
+        c.expect(TokKind.KwOf, "expected 'of' in for..of loop")?
+        // The loop variable is in its dead zone while the iterable runs. It is
+        // never initialized; each iteration binds its own copy in an inner scope.
+        if !c.hoisted_here(var_name) { c.emit_u8(OP_EMPTY) }
+        let tdz_slot = c.declare_local(var_name.clone(), true)?
+        let fidx_for = c.cur_fn_idx()
+        c.fns[fidx_for].locals[tdz_slot.to_u64()].pending = true
+        c.parse_expr()?
+        c.expect(TokKind.RParen, "expected ')' after for..of header")?
+
+        let iter_slot = c.declare_local("", true)?
+        let zero_cid = c.add_num_const(0.0)
+        c.emit_op_u16(OP_CONST, zero_cid)
+        let idx_slot = c.declare_local("", false)?
+
+        let fi = c.cur_fn_idx()
+        let outer_depth = c.fns[fi].scope_depth
+        let loop_start = c.fns[fi].chunk.code.len()
+        c.emit_op_u16(OP_GET_LOCAL, idx_slot)
+        c.emit_op_u16(OP_GET_LOCAL, iter_slot)
+        c.emit_u8(OP_ARRAY_LEN)
+        c.emit_u8(OP_LT)
+        let exit_jump = c.emit_jump(OP_JUMP_IF_FALSE)
+        c.emit_u8(OP_POP)
+
+        c.begin_scope()
+        c.emit_op_u16(OP_GET_LOCAL, iter_slot)
+        c.emit_op_u16(OP_GET_LOCAL, idx_slot)
+        c.emit_u8(OP_GET_INDEX)
+        let _ = c.declare_local(move var_name, is_const)?
+        c.fns[fi].loops.push(LoopCtx {
+            scope_depth: outer_depth,
+            continue_target: loop_start,
+            is_for_of: true,
+            try_depth: c.fns[fi].try_depth,
+            continue_jumps: [],
+            break_jumps: [],
+        })
+        c.parse_body()?
+        let lctx = c.fns[fi].loops.pop() catch {
+            std.NotFound => fail EsError.Syntax { msg: "internal loop stack error", line: c.prev.line }
+        }
+        c.end_scope()
+
+        let cn = lctx.continue_jumps.len()
+        loop (i: u64 = 0) {
+            if i >= cn { break }
+            c.patch_jump(lctx.continue_jumps[i])?
+            continue(i + 1u64)
+        }
+
+        c.emit_op_u16(OP_GET_LOCAL, idx_slot)
+        let one_cid = c.add_num_const(1.0)
+        c.emit_op_u16(OP_CONST, one_cid)
+        c.emit_u8(OP_ADD)
+        c.emit_op_u16(OP_SET_LOCAL, idx_slot)
+        c.emit_u8(OP_POP)
+        c.emit_loop(loop_start)?
+
+        c.patch_jump(exit_jump)?
+        c.emit_u8(OP_POP)
+        let bn = lctx.break_jumps.len()
+        loop (i: u64 = 0) {
+            if i >= bn { break }
+            c.patch_jump(lctx.break_jumps[i])?
+            continue(i + 1u64)
+        }
+        c.end_scope()
+        return
+    }
+
+    // return [expr]
+    if c.eat(TokKind.KwReturn)? {
+        if c.check(TokKind.Semi) || c.check(TokKind.RBrace) || c.check(TokKind.Eof) {
+            let _ = c.eat(TokKind.Semi)?
+            c.emit_u8(OP_UNDEFINED)
+            c.emit_u8(OP_RETURN)
+        } else {
+            c.parse_expr()?
+            let _ = c.eat(TokKind.Semi)?
+            c.emit_u8(OP_RETURN)
+        }
+        return
+    }
+
+    // throw expr
+    if c.eat(TokKind.KwThrow)? {
+        c.parse_expr()?
+        let _ = c.eat(TokKind.Semi)?
+        c.emit_u8(OP_THROW)
+        return
+    }
+
+    // try { ... } catch [(e)] { ... }
+    if c.eat(TokKind.KwTry)? {
+        let catch_jump = c.emit_jump(OP_PUSH_TRY)
+        c.expect(TokKind.LBrace, "expected '{' after 'try'")?
+        let fi = c.cur_fn_idx()
+        c.fns[fi].try_depth += 1u32
+        c.parse_block()?
+        c.fns[fi].try_depth -= 1u32
+        c.emit_u8(OP_POP_TRY)
+        let end_jump = c.emit_jump(OP_JUMP)
+
+        c.patch_jump(catch_jump)?
+        c.expect(TokKind.KwCatch, "expected 'catch' after try block")?
+        c.begin_scope()
+        if c.eat(TokKind.LParen)? {
+            c.expect(TokKind.Ident, "expected catch variable name")?
+            let err_name = c.prev.text.clone()
+            c.expect(TokKind.RParen, "expected ')' after catch variable")?
+            let _ = c.declare_local(move err_name, false)?
+        } else {
+            c.emit_u8(OP_POP)
+        }
+        c.expect(TokKind.LBrace, "expected '{' before catch body")?
+        c.parse_block()?
+        c.end_scope()
+        c.patch_jump(end_jump)?
+        return
+    }
+
+    // Expression statement
+    c.parse_expr()?
+    let _ = c.eat(TokKind.Semi)?
+    if c.fns.len() == 1u64 && c.fns[0].scope_depth == 0u32 && c.check(TokKind.Eof) {
+        c.emit_u8(OP_RETURN)
+    } else {
+        c.emit_u8(OP_POP)
+    }
+}
+
+pub fn compile(source: str) -> Program fails { EsError } {
+    let lx = Lexer.new(source.clone())
+    let hoists = HoistIndex {}
+    let scanned = hoists.scan(source, mut lx)
+    lx.pos = 0u64
+    lx.line = 1u32
+    lx.tpl_depths.clear()
+    if !scanned {
+        // A lexical error anywhere is reported before any syntax error.
+        while lx.next()?.kind != TokKind.Eof {}
+        lx.pos = 0u64
+        lx.line = 1u32
+    }
+    let first = lx.next()?
+    let dummy = Token { kind: TokKind.Eof, text: "", num: 0.0, line: 1 }
+    let c = Compiler {
+        lx: move lx,
+        cur: move first,
+        prev: move dummy,
+        protos: [],
+        fns: [FnState.new("<script>", 0u16)],
+        hoists: move hoists,
+    }
+    c.hoist_scope(0u64)?
+    loop () {
+        if c.check(TokKind.Eof) { break }
+        c.parse_stmt()?
+        continue()
+    }
+    if c.overflow {
+        fail EsError.Syntax { msg: "too many constants, functions, upvalues, or imports", line: c.prev.line }
+    }
+    c.emit_u8(OP_UNDEFINED)
+    c.emit_u8(OP_RETURN)
+
+    let entry_fn = c.fns.pop() catch {
+        std.NotFound => fail EsError.Syntax { msg: "internal compiler error", line: 1u32 }
+    }
+    let entry_id = c.protos.len().to_u32()
+    c.protos.push(Proto {
+        name: move entry_fn.name,
+        arity: 0u16,
+        proto_base: 0u32,
+        chunk: move entry_fn.chunk,
+        upvalues: move entry_fn.upvalues,
+    })
+    Program { protos: move c.protos, entry: entry_id }
+}

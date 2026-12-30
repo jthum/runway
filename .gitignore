@@ -1,0 +1,9 @@
+# Build outputs
+runway-release
+runway-release-stripped
+runway-optz
+runway-optz-stripped
+
+# Generated local test certificates
+certs/*.crt
+certs/*.key

@@ -1,0 +1,246 @@
+namespace runway
+
+test "filename_to_host_spec maps exact, pattern, and catch-all" {
+    assert(filename_to_host_spec("oddmint.com.js") == .Some("oddmint.com"))
+    assert(filename_to_host_spec("_client.oddmint.com.js") == .Some(":client.oddmint.com"))
+    assert(filename_to_host_spec("_branch.preview.wird.dev.js") == .Some(":branch.preview.wird.dev"))
+    assert(filename_to_host_spec("_.js") == .Some("*"))
+    assert(filename_to_host_spec("README.md") is .None)
+    assert(filename_to_host_spec(".js") is .None)
+}
+
+test "normalize_host strips port, dot, and lowercases" {
+    assert(normalize_host("OddMint.COM:8080") == "oddmint.com")
+    assert(normalize_host("  EXAMPLE.com.  ") == "example.com")
+    assert(normalize_host("localhost:3000") == "localhost")
+}
+
+test "host pattern matching and DNS label safety" {
+    let .Some(pat) = HostPattern.parse(":client.oddmint.com") else { assert(false)
+        return }
+    let .Some(caps) = pat.matches("acme.oddmint.com") else { assert(false)
+        return }
+    assert(caps.len() == 1u64)
+    let (k, v) = caps[0]
+    assert(k == "client" && v == "acme")
+
+    // Rejects wrong depth, wrong suffix, or unsafe characters
+    assert(pat.matches("a.b.oddmint.com") is .None)
+    assert(pat.matches("acme.other.com") is .None)
+    assert(pat.matches("../etc.oddmint.com") is .None)
+
+    // Template expansion
+    assert(expand_host_template("/srv/clients/:client", "acme.oddmint.com", caps) == "/srv/clients/acme")
+}
+
+test "site table specificity: exact beats pattern beats catch-all" {
+    provide { std.sys.Clock.Live } {
+    let table = SiteTable.new()
+    let catch_all = compile_site_source("_.js", "root(\"/srv/default\")", 1, 10) catch { _ => {
+        assert(false)
+        return
+    } }
+    let pattern = compile_site_source("_client.oddmint.com.js", "root(\"/srv/clients/:client\")", 1, 10) catch { _ => {
+        assert(false)
+        return
+    } }
+    let exact = compile_site_source("vip.oddmint.com.js", "root(\"/srv/vip\")\nalias(\"www.vip.oddmint.com\")", 1, 10) catch { _ => {
+        assert(false)
+        return
+    } }
+    table.sites.push(move catch_all)
+    table.sites.push(move pattern)
+    table.sites.push(move exact)
+
+    // Exact match wins over pattern and catch-all
+    let .Some(m1) = table.match_host("vip.oddmint.com:8080") else { assert(false)
+        return }
+    assert(table.sites[m1.site_idx].decl.filename == "vip.oddmint.com.js")
+
+    // Exact alias wins
+    let .Some(m2) = table.match_host("www.vip.oddmint.com") else { assert(false)
+        return }
+    assert(table.sites[m2.site_idx].decl.filename == "vip.oddmint.com.js")
+
+    // Pattern wins over catch-all
+    let .Some(m3) = table.match_host("acme.oddmint.com") else { assert(false)
+        return }
+    assert(table.sites[m3.site_idx].decl.filename == "_client.oddmint.com.js")
+    assert(m3.captures.len() == 1u64)
+
+    // Catch-all matches unknown host
+    let .Some(m4) = table.match_host("random.example.org") else { assert(false)
+        return }
+    assert(table.sites[m4.site_idx].decl.filename == "_.js")
+    }
+}
+
+test "redirect wildcard and exact rules" {
+    let r1 = RedirectRule { from: "/old-blog/*", to: "/blog/*", status: 301u16 }
+    assert(r1.match_path("/old-blog/hello-world") == .Some("/blog/hello-world"))
+    assert(r1.match_path("/other") is .None)
+
+    let r2 = RedirectRule { from: "/about-us", to: "/about", status: 302u16 }
+    assert(r2.match_path("/about-us") == .Some("/about"))
+    assert(r2.match_path("/about-us/team") is .None)
+}
+
+test "cache control duration parsing" {
+    assert(parse_cache_control("30s") == "public, max-age=30")
+    assert(parse_cache_control("10m") == "public, max-age=600")
+    assert(parse_cache_control("1h") == "public, max-age=3600")
+    assert(parse_cache_control("7d") == "public, max-age=604800")
+    assert(parse_cache_control("immutable") == "public, max-age=31536000, immutable")
+    assert(parse_cache_control("no-store") == "no-store")
+    assert(parse_cache_control("private, max-age=60") == "private, max-age=60")
+}
+
+test "route pattern matching with params and wildcard" {
+    let p1 = RoutePattern.parse("/users/:id/posts/:slug")
+    let .Some(c1) = p1.matches("/users/42/posts/hello") else { assert(false)
+        return }
+    assert(c1.len() == 2u64)
+    let (k0, v0) = c1[0]
+    let (k1, v1) = c1[1]
+    assert(k0 == "id" && v0 == "42" && k1 == "slug" && v1 == "hello")
+    assert(p1.matches("/users/42") is .None)
+
+    let p2 = RoutePattern.parse("/files/*")
+    let .Some(c2) = p2.matches("/files/a/b/c.txt") else { assert(false)
+        return }
+    assert(c2.len() == 1u64)
+    let (wk, wv) = c2[0]
+    assert(wk == "rest" && wv == "a/b/c.txt")
+}
+
+test "declarative site drops VM; programmable site keeps VM and runs routes" {
+    provide { std.sys.Clock.Live } {
+    let static_src = """
+// Purely static site
+root("/srv/static")
+alias("www.static.test")
+cache("1h")
+redirect("/old/*", "/new/*", 301)
+header("X-Powered-By", "Runway")
+"""
+    let s1 = compile_site_source("static.test.js", static_src, 1, 100) catch { _ => {
+        assert(false)
+        return
+    } }
+    assert(s1.vm is .None)
+    assert(s1.decl.root == .Some("/srv/static"))
+    assert(s1.decl.cache_control == .Some("public, max-age=3600"))
+    assert(s1.decl.redirects.len() == 1u64)
+    assert(s1.decl.headers.len() == 1u64)
+
+    let dyn_src = """
+root("/srv/app")
+get("/api/hello/:name", (req) => json({ hello: req.params.name, host: req.host }))
+"""
+    let s2 = compile_site_source("app.test.js", dyn_src, 1, 100) catch { _ => {
+        assert(false)
+        return
+    } }
+    assert(s2.vm is .Some(_))
+    assert(s2.routes.len() == 1u64)
+    }
+}
+
+test "bad site config fails cleanly with LoadError" {
+    provide { std.sys.Clock.Live } {
+    let bad = compile_site_source("broken.test.js", "this is not valid js {{{", 1, 20) catch { err => {
+        assert(err.filename == "broken.test.js")
+        assert(!err.message.is_empty())
+        return
+    } }
+    let _ = bad
+    assert(false)
+    }
+}
+
+test "dispatch_request runs script routes, redirects, and allow gatekeeper" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+    let table = SiteTable.new()
+    let app_src = """
+redirect("/old/*", "/new/*", 301)
+header("X-Server", "Runway")
+get("/api/hi/:name", (req) => json({ hi: req.params.name, host: req.host }))
+post("/api/echo", (req) => text("echo:" + req.body))
+"""
+    let s_app = compile_site_source("app.local.js", app_src, 1, 100) catch { _ => {
+        assert(false)
+        return
+    } }
+    let catch_src = """
+allow((host) => host === "allowed.example")
+get("/", (req) => text("ok:" + req.host))
+"""
+    let s_catch = compile_site_source("_.js", catch_src, 1, 100) catch { _ => {
+        assert(false)
+        return
+    } }
+    table.sites.push(move s_app)
+    table.sites.push(move s_catch)
+
+    let state = std.sync.Shared.new_mutex(ServerState {
+        sites_dir: ".",
+        table: move table,
+        tls_server: .None,
+    })
+    defer release_state(move state)
+
+    // Helper to build an http.Request from raw HTTP/1.1 wire bytes
+    let raw1 = "GET /api/hi/jayadeep HTTP/1.1\r\nHost: app.local\r\n\r\n"
+    let rx1 = std.bytes.Bytes.new()
+    rx1.push_str(raw1)
+    let h1 = http.parse_head(rx1.view_of(), rx1.len()) catch { _ => {
+        assert(false)
+        return
+    } }
+    let w1 = http.WireRequest { head: h1, body: std.bytes.Span { off: rx1.len().to_u32(), len: 0u32 } }
+    let r1 = dispatch_request(state, http.Request.from_wire(w1, move rx1))
+    assert(r1.status == 200u16)
+    assert(r1.header("x-server") == .Some("Runway"))
+    let body1 = std.text.from_utf8_slice(r1.body.as_bytes()) catch { _ => "" }
+    assert(body1.contains("\"hi\":\"jayadeep\""))
+    assert(body1.contains("\"host\":\"app.local\""))
+
+    // Redirect test
+    let raw2 = "GET /old/post-1 HTTP/1.1\r\nHost: app.local\r\n\r\n"
+    let rx2 = std.bytes.Bytes.new()
+    rx2.push_str(raw2)
+    let h2 = http.parse_head(rx2.view_of(), rx2.len()) catch { _ => {
+        assert(false)
+        return
+    } }
+    let w2 = http.WireRequest { head: h2, body: std.bytes.Span { off: rx2.len().to_u32(), len: 0u32 } }
+    let r2 = dispatch_request(state, http.Request.from_wire(w2, move rx2))
+    assert(r2.status == 301u16)
+    assert(r2.header("location") == .Some("/new/post-1"))
+
+    // allow() gatekeeper: blocked host -> 403, allowed host -> 200
+    let raw3 = "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+    let rx3 = std.bytes.Bytes.new()
+    rx3.push_str(raw3)
+    let h3 = http.parse_head(rx3.view_of(), rx3.len()) catch { _ => {
+        assert(false)
+        return
+    } }
+    let w3 = http.WireRequest { head: h3, body: std.bytes.Span { off: rx3.len().to_u32(), len: 0u32 } }
+    let r3 = dispatch_request(state, http.Request.from_wire(w3, move rx3))
+    assert(r3.status == 403u16)
+
+    let raw4 = "GET / HTTP/1.1\r\nHost: allowed.example\r\n\r\n"
+    let rx4 = std.bytes.Bytes.new()
+    rx4.push_str(raw4)
+    let h4 = http.parse_head(rx4.view_of(), rx4.len()) catch { _ => {
+        assert(false)
+        return
+    } }
+    let w4 = http.WireRequest { head: h4, body: std.bytes.Span { off: rx4.len().to_u32(), len: 0u32 } }
+    let r4 = dispatch_request(state, http.Request.from_wire(w4, move rx4))
+    assert(r4.status == 200u16)
+    let body4 = std.text.from_utf8_slice(r4.body.as_bytes()) catch { _ => "" }
+    assert(body4 == "ok:allowed.example")
+    }
+}

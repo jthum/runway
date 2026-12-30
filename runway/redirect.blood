@@ -1,0 +1,49 @@
+namespace runway
+
+/// A native redirect rule compiled from redirect(from, to, status?).
+pub struct RedirectRule {
+    pub from: str,
+    pub to: str,
+    pub status: u16 = 302,
+}
+
+/// Matches a request path against a redirect rule and returns the Location target if matched.
+/// Supports exact paths ("/old") and trailing wildcard ("/old-blog/*" -> "/blog/*").
+pub fn RedirectRule.match_path(rule: RedirectRule, path: str) -> Option<str> {
+    if rule.from.ends_with("*") {
+        let prefix = rule.from[0..(rule.from.len() - 1u64)].clone()
+        if !path.starts_with(prefix) { return .None }
+        let rest = path[prefix.len()..path.len()].clone()
+        if rule.to.contains("*") {
+            return .Some(rule.to.replace("*", rest))
+        }
+        return .Some(rule.to.clone())
+    }
+    if path == rule.from {
+        return .Some(rule.to.clone())
+    }
+    .None
+}
+
+/// Converts a human-readable cache spec ("30s", "10m", "1h", "7d", "immutable", "no-store")
+/// into a Cache-Control header value. Unknown specs pass through verbatim as a raw header.
+pub fn parse_cache_control(spec: str) -> str {
+    let s = spec.trim()
+    if s.is_empty() { return "" }
+    if s == "no-store" { return "no-store" }
+    if s == "no-cache" { return "no-cache" }
+    if s == "immutable" { return "public, max-age=31536000, immutable" }
+    let n = s.len()
+    if n >= 2u64 {
+        let unit = s.byte(n - 1u64)
+        let num_str = s[0..(n - 1u64)].clone()
+        let parsed = std.num.parse_u64(num_str) catch { _ => 0u64 }
+        if parsed > 0u64 {
+            if unit == 's' { return "public, max-age=$parsed" }
+            if unit == 'm' { return "public, max-age=${parsed * 60u64}" }
+            if unit == 'h' { return "public, max-age=${parsed * 3600u64}" }
+            if unit == 'd' { return "public, max-age=${parsed * 86400u64}" }
+        }
+    }
+    s
+}

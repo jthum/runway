@@ -1,0 +1,242 @@
+namespace runway
+
+/// Builds a tls.TlsServer with SNI identities for every site that declares tls(cert, key).
+/// Returns (Option<TlsServer>, errors). Bad cert files are reported without blocking other sites.
+pub fn build_tls_server(table: SiteTable) -> (Option<tls.TlsServer>, Vec<LoadError>) needs { std.sys.Fs } {
+    let identities = Vec.new_linear<tls.ServerIdentity>()
+    let errors: Vec<LoadError> = []
+
+    for i in 0..table.sites.len() {
+        let decl = table.sites[i].decl
+        let .Some(tf) = decl.tls else { continue }
+        let cert_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tf.cert_path)?) } catch { _ => .None }
+        let .Some(cert_pem) = cert_opt else {
+            errors.push(LoadError { filename: decl.filename.clone(), message: "failed to read TLS cert '${tf.cert_path}'" })
+            continue
+        }
+        let key_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tf.key_path)?) } catch { _ => .None }
+        let .Some(key_pem) = key_opt else {
+            errors.push(LoadError { filename: decl.filename.clone(), message: "failed to read TLS key '${tf.key_path}'" })
+            continue
+        }
+
+        let names: Vec<str> = []
+        if decl.primary_host.is_exact() {
+            names.push(decl.primary_host.raw.clone())
+        }
+        for a in 0..decl.aliases.len() {
+            if decl.aliases[a].is_exact() {
+                names.push(decl.aliases[a].raw.clone())
+            }
+        }
+
+        let id_opt: Option<tls.ServerIdentity> = try { .Some(tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), move names)?) } catch { _ => .None }
+        let .Some(id) = id_opt else {
+            errors.push(LoadError { filename: decl.filename.clone(), message: "invalid TLS PEM cert/key for '${decl.filename}'" })
+            continue
+        }
+        identities.push_linear(move id)
+    }
+
+    if identities.is_empty() {
+        identities.drain_with() { move id => id.wipe() }
+        return (.None, move errors)
+    }
+
+    let cfg = tls.ServerConfig {
+        identities: move identities,
+        fallback: .Some(0u64),
+        alpn: ["http/1.1"],
+    }
+    let srv = tls.TlsServer.from_config(move cfg) catch { _ => {
+        errors.push(LoadError { filename: "tls", message: "failed to build TLS server config" })
+        return (.None, move errors)
+    } }
+    (.Some(move srv), move errors)
+}
+
+priv fn random_seed32() -> [u8; 32] needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32u64) catch { _ => [] }
+    let out: [u8; 32] = [0u8; 32]
+    let n = if raw.len() < 32u64 { raw.len() } else { 32u64 }
+    for i in 0..n {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    let limit = buf.len - 3u64
+    for i in 0..limit {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn drive_tls_handshake(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move fd: std.os.Fd,
+) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let _ = std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
+    let seed = random_seed32()
+    let start_ms = std.sys.Clock.now() / 1_000_000u64
+    let hs_opt: Option<tls.io.Handshake> = state.with_mutex() { st =>
+        if st.tls_server is .Some(tls_srv) {
+            .Some(tls.io.Handshake.server(tls_srv, move fd, seed, start_ms, 5000u64))
+        } else {
+            std.sys.Net.close_quiet(move fd)
+            .None
+        }
+    }
+    let .Some(hs) = hs_opt else { return .None }
+
+    loop (cur: tls.io.Handshake = move hs) {
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        let step = cur.drive(now_ms) catch { _ => return .None }
+        match step {
+            .Open { stream } => return .Some(move stream),
+            .Waiting { hs: next_hs } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move next_hs)
+            }
+        }
+    }
+    .None
+}
+
+priv fn write_all_tls(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Clock } {
+    let pos: u64 = 0
+    let s = move stream
+    let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 5000u64
+
+    while pos < data.len {
+        let (s2, flow) = s.write(data[pos..data.len])
+        s = move s2
+        match flow {
+            .Moved { n } => {
+                pos += n
+            }
+            .Blocked => {
+                if (std.sys.Clock.now() / 1_000_000u64) > deadline_ms {
+                    return (move s, false)
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            .Ended => return (move s, false),
+            .Failed { .. } => return (move s, false),
+        }
+    }
+
+    loop {
+        match s.flush() {
+            .Done => return (move s, true),
+            .Pending => {
+                if (std.sys.Clock.now() / 1_000_000u64) > deadline_ms {
+                    return (move s, false)
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            .Failed { .. } => return (move s, false),
+        }
+    }
+    (move s, true)
+}
+
+/// Handles one accepted HTTPS connection (HTTP/1.1 over TLS 1.3 with SNI).
+pub fn handle_tls_connection(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move fd: std.os.Fd,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(stream) = drive_tls_handshake(state, move fd) else { return }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 10000u64
+    let head_end_opt: Option<u64> = .None
+
+    // Read request headers
+    while head_end_opt is .None {
+        if rx.len() > 65536u64 {
+            stream.close()
+            return
+        }
+        let (s2, flow) = stream.read(mut rx)
+        stream = move s2
+        if find_header_end(rx.view_of()) is .Some(end_pos) {
+            head_end_opt = .Some(end_pos)
+            break
+        }
+        match flow {
+            .Moved { .. } => {}
+            .Blocked => {
+                if (std.sys.Clock.now() / 1_000_000u64) > deadline_ms {
+                    stream.close()
+                    return
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            .Ended => {
+                stream.close()
+                return
+            }
+            .Failed { .. } => {
+                stream.close()
+                return
+            }
+        }
+    }
+
+    let .Some(head_end) = head_end_opt else {
+        stream.close()
+        return
+    }
+
+    let head = http.parse_head(rx.view_of(), head_end) catch { _ => {
+        stream.close()
+        return
+    } }
+
+    // Read remaining Content-Length body if any (capped at 1 MiB)
+    let want_total = head_end + head.content_length
+    if head.content_length > 1_048_576u64 {
+        stream.close()
+        return
+    }
+    while rx.len() < want_total {
+        let (s2, flow) = stream.read(mut rx)
+        stream = move s2
+        match flow {
+            .Moved { .. } => {}
+            .Blocked => {
+                if (std.sys.Clock.now() / 1_000_000u64) > deadline_ms {
+                    stream.close()
+                    return
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            .Ended => break,
+            .Failed { .. } => {
+                stream.close()
+                return
+            }
+        }
+    }
+
+    let body_len = if rx.len() > head_end { rx.len() - head_end } else { 0u64 }
+    let wire = http.WireRequest {
+        head: head,
+        body: std.bytes.Span { off: head_end.to_u32(), len: body_len.to_u32() },
+    }
+    let http_req = http.Request.from_wire(wire, move rx)
+    let body_mode = if http_req.method() == http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+    let resp = dispatch_request(state, http_req)
+
+    let date_hdr = http.date_header(std.sys.Clock.wall())
+    let tx = std.bytes.Bytes.with_capacity(1024u64)
+    http.write_response(mut tx, move resp, date_hdr, true, body_mode)
+
+    let (s_done, _) = write_all_tls(move stream, tx.view_of())
+    s_done.close()
+}

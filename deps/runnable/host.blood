@@ -1,0 +1,76 @@
+namespace runnable
+
+// The host interface. runnable owns the mechanism: every import statement, cached
+// or not, and every call to a mounted function is put to the provided Host.
+// Permission policy lives in the host.
+
+pub struct ImportAttr {
+    pub key: str,
+    pub value: str,
+}
+
+pub struct Import {
+    pub importer: str,              // id of the module instance doing the import
+    pub specifier: str,
+    pub attrs: Vec<ImportAttr> = [],
+    pub from_root: bool = false,    // the importer is the entry script
+    pub is_mounted: bool = false,   // 'specifier' names a mounted capability module
+}
+
+pub fn Import.attr(req: Import, key: str) -> Option<str> {
+    for i in 0..req.attrs.len() {
+        if req.attrs[i].key == key { return .Some(req.attrs[i].value.clone()) }
+    }
+    .None
+}
+
+pub enum Resolved {
+    // Bind the named mounted capability module.
+    Capability(str),
+    // Bind the script instance 'id'. A live instance is reused; a new one is compiled
+    // from 'source', or from the script registered under the specifier.
+    Script { id: str, source: Option<str> = .None },
+    // Refuse the import.
+    Deny(str),
+}
+
+/// One call from a script into a mounted function.
+pub struct HostCall {
+    pub caller: str,    // id of the module instance whose code made the call
+    pub module: str,
+    pub name: str,
+    pub args: Vec<Value>,
+}
+
+/// What a VM asks of its embedder. Provide a layer once around the code that runs
+/// scripts. Both operations have defaults, so a layer writes only what it changes.
+pub service Host default Host.Strict {
+    fn resolve(req: Import) -> Resolved { req.strict() }
+    fn call(_call: HostCall, mut _vm: Vm) -> Value fails { EsError } { Value.Undefined }
+}
+
+/// Default host: only the entry script may import mounted capabilities.
+pub layer Host.Strict: Host {}
+
+/// Host for trusted code: every script may import every mounted capability.
+pub layer Host.Permissive: Host {
+    fn resolve(req: Import) -> Resolved { req.permissive() }
+}
+
+priv fn default_resolution(req: Import, grant: bool) -> Resolved {
+    if req.is_mounted {
+        return if grant { Resolved.Capability(req.specifier.clone()) } else { Resolved.Deny("host capabilities are not granted to imported scripts") }
+    }
+    Resolved.Script { id: req.specifier.clone() }
+}
+
+/// The Host.Strict answer, for custom hosts to build on.
+pub fn Import.strict(req: Import) -> Resolved { default_resolution(req, req.from_root) }
+
+/// The Host.Permissive answer, for custom hosts to build on.
+pub fn Import.permissive(req: Import) -> Resolved { default_resolution(req, true) }
+
+/// Lazy loading on top of a built-in policy: use 'source' when the answer is a script.
+pub fn Resolved.with_source(move r: Resolved, move source: Option<str>) -> Resolved {
+    if r is .Script { id, .. } { Resolved.Script { id: id.clone(), source: move source } } else { move r }
+}

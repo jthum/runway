@@ -1,0 +1,107 @@
+namespace runway
+
+/// One segment of a compiled route path pattern.
+pub enum PathSeg {
+    Literal(str),
+    Param(str),
+    Wildcard,
+}
+
+/// A parsed route path pattern supporting exact paths, :param segments, and trailing '*'.
+pub struct RoutePattern {
+    pub raw: str,
+    pub segs: Vec<PathSeg> = [],
+}
+
+/// Parses an HTTP method name (case-insensitive) into http.Method.
+pub fn parse_method_name(name: str) -> Option<http.Method> {
+    let m = to_lower_ascii(name.trim())
+    if m == "get" { return .Some(http.Method.Get) }
+    if m == "head" { return .Some(http.Method.Head) }
+    if m == "post" { return .Some(http.Method.Post) }
+    if m == "put" { return .Some(http.Method.Put) }
+    if m == "delete" || m == "del" { return .Some(http.Method.Delete) }
+    if m == "patch" { return .Some(http.Method.Patch) }
+    if m == "options" { return .Some(http.Method.Options) }
+    .None
+}
+
+/// Converts http.Method to its standard uppercase string.
+pub fn method_to_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+priv fn trim_slashes(p: str) -> str {
+    let start: u64 = 0
+    let end = p.len()
+    while start < end && p.byte(start) == '/' {
+        start += 1u64
+    }
+    while end > start && p.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    p[start..end].clone()
+}
+
+/// Parses a route pattern such as "/api/hello", "/users/:id", or "/files/*".
+pub fn RoutePattern.parse(pattern: str) -> RoutePattern {
+    let trimmed = trim_slashes(pattern.trim())
+    if trimmed.is_empty() {
+        return RoutePattern { raw: pattern.clone(), segs: [] }
+    }
+    let parts = trimmed.split("/")
+    let segs: Vec<PathSeg> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p == "*" {
+            segs.push(PathSeg.Wildcard)
+            break
+        } else if p.starts_with(":") && p.len() > 1u64 {
+            segs.push(PathSeg.Param(p[1..p.len()].clone()))
+        } else {
+            segs.push(PathSeg.Literal(p.clone()))
+        }
+    }
+    RoutePattern { raw: pattern.clone(), segs: move segs }
+}
+
+/// Matches a request path against a RoutePattern. Returns captured params on match.
+pub fn RoutePattern.matches(pat: RoutePattern, path: str) -> Option<Vec<(str, str)>> {
+    let trimmed = trim_slashes(path)
+    let parts: Vec<str> = if trimmed.is_empty() { [] } else { trimmed.split("/") }
+    let captures: Vec<(str, str)> = []
+    let pn = pat.segs.len()
+    let rn = parts.len()
+    for i in 0..pn {
+        match pat.segs[i] {
+            .Wildcard => {
+                let rest: Vec<str> = []
+                for j in i..rn {
+                    rest.push(parts[j].clone())
+                }
+                captures.push(("rest", std.text.join(rest, "/")))
+                return .Some(move captures)
+            }
+            .Param(name) => {
+                if i >= rn { return .None }
+                captures.push((name.clone(), parts[i].clone()))
+            }
+            .Literal(lit) => {
+                if i >= rn || parts[i] != lit { return .None }
+            }
+        }
+    }
+    if rn != pn { return .None }
+    .Some(move captures)
+}

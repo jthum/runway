@@ -1,0 +1,341 @@
+namespace runway
+
+/// Shared live server state protected by a mutex.
+pub linear struct ServerState {
+    pub sites_dir: str,
+    pub table: SiteTable,
+    pub tls_server: Option<tls.TlsServer> = .None,
+}
+
+pub fn ServerState.close(move st: ServerState) {
+    let ServerState { tls_server, .. } = move st
+    match move tls_server {
+        .Some(t) => t.close(),
+        .None => (),
+    }
+}
+
+pub fn release_state(move s: std.sync.Shared<std.sync.Mutex<ServerState>>) {
+    std.sync.Shared.release_mutex_with(move s) { move st => st.close() }
+}
+
+priv fn is_compressible_ct(ct: str) -> bool {
+    let lower = to_lower_ascii(ct)
+    lower.starts_with("text/") ||
+    lower.starts_with("application/json") ||
+    lower.starts_with("application/javascript") ||
+    lower.starts_with("application/xml") ||
+    lower.starts_with("image/svg+xml")
+}
+
+priv fn accepts_gzip(req: http.Request) -> bool {
+    let .Some(ae) = req.header("accept-encoding") else { return false }
+    to_lower_ascii(ae).contains("gzip")
+}
+
+priv fn maybe_gzip_response(req: http.Request, move resp: http.Response) -> http.Response {
+    if resp.status < 200u16 || resp.status >= 300u16 { return move resp }
+    if req.method() == http.Method.Head { return move resp }
+    if !accepts_gzip(req) { return move resp }
+    if resp.header("content-encoding") is .Some(_) { return move resp }
+    if !is_compressible_ct(resp.content_type) { return move resp }
+    let raw_len = resp.body.len()
+    if raw_len < 256u64 || raw_len > 1_048_576u64 { return move resp }
+
+    let compressed = std.compress.gzip.compress(resp.body.as_bytes())
+    if compressed.len() >= raw_len { return move resp }
+
+    let ct = resp.content_type.clone()
+    let status = resp.status
+    let headers = resp.headers.clone()
+    let out = http.Response.bytes(status, move compressed)
+        .with_content_type(ct)
+    // Preserve existing headers and add Content-Encoding + Vary
+    let merged = http.Response {
+        status: out.status,
+        content_type: out.content_type,
+        headers: headers,
+        body: out.body,
+    }
+    merged
+        .with_header("Content-Encoding", "gzip")
+        .with_added_header("Vary", "Accept-Encoding")
+}
+
+priv fn apply_site_headers(move resp: http.Response, headers: Vec<(str, str)>) -> http.Response {
+    let out = move resp
+    for i in 0..headers.len() {
+        let (name, val) = headers[i]
+        if out.header(name) is .None {
+            out = out.with_header(name, val)
+        }
+    }
+    out
+}
+
+priv fn is_truthy(v: runnable.Value) -> bool {
+    match v {
+        .Undefined => false,
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => n != 0.0,
+        _ => true,
+    }
+}
+
+priv fn build_js_request(
+    mut vm: runnable.Vm,
+    req: http.Request,
+    host: str,
+    path: str,
+    query: str,
+    params: Vec<(str, str)>,
+) -> runnable.Value fails { runnable.EsError } {
+    let obj = vm.obj_new()?
+    let m_val = vm.str_val(method_to_str(req.method()))?
+    vm.obj_set(obj, "method", m_val)?
+    let p_val = vm.str_val(path.clone())?
+    vm.obj_set(obj, "path", p_val)?
+    let q_val = vm.str_val(query.clone())?
+    vm.obj_set(obj, "query", q_val)?
+    let h_val = vm.str_val(host.clone())?
+    vm.obj_set(obj, "host", h_val)?
+
+    let params_obj = vm.obj_new()?
+    for i in 0..params.len() {
+        let (k, v) = params[i]
+        let vv = vm.str_val(v.clone())?
+        vm.obj_set(params_obj, k.clone(), vv)?
+    }
+    vm.obj_set(obj, "params", params_obj)?
+
+    let hdrs_obj = vm.obj_new()?
+    let common_hdrs: Vec<str> = [
+        "host", "user-agent", "accept", "accept-encoding",
+        "content-type", "authorization", "cookie", "referer", "x-forwarded-for",
+    ]
+    for i in 0..common_hdrs.len() {
+        let hk = common_hdrs[i]
+        if req.header(hk) is .Some(hv) {
+            let hvv = vm.str_val(hv)?
+            vm.obj_set(hdrs_obj, hk.clone(), hvv)?
+        }
+    }
+    vm.obj_set(obj, "headers", hdrs_obj)?
+
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch { _ => "" }
+    let b_val = vm.str_val(body_str)?
+    vm.obj_set(obj, "body", b_val)?
+    obj
+}
+
+priv fn value_to_response(vm: runnable.Vm, val: runnable.Value) -> http.Response fails { runnable.EsError } {
+    if val is .Str(_) {
+        return http.Response.text(200u16, vm.to_str(val))
+    }
+    if val is .Object(_) {
+        let status_v = vm.obj_get(val, "status")
+        let status: u16 = if status_v is .Num(n) {
+            if n >= 100.0 && n <= 599.0 { n.to_u64().to_u16() } else { 200u16 }
+        } else {
+            200u16
+        }
+
+        let json_v = vm.obj_get(val, "json")
+        let resp = if !(json_v is .Undefined) {
+            let body = vm.to_json(json_v)?
+            http.Response.text(status, move body)
+                .with_content_type("application/json; charset=utf-8")
+        } else {
+            let body_v = vm.obj_get(val, "body")
+            let body = if body_v is .Undefined { "" } else { vm.to_str(body_v) }
+            let ct_v = vm.obj_get(val, "content_type")
+            let ct = if ct_v is .Undefined { "text/plain; charset=utf-8" } else { vm.to_str(ct_v) }
+            http.Response.text(status, move body).with_content_type(ct)
+        }
+
+        let loc_v = vm.obj_get(val, "location")
+        if !(loc_v is .Undefined) {
+            resp = resp.with_header("Location", vm.to_str(loc_v))
+        }
+        let cc_v = vm.obj_get(val, "cache_control")
+        if !(cc_v is .Undefined) {
+            resp = resp.with_header("Cache-Control", vm.to_str(cc_v))
+        }
+        return resp
+    }
+    if val is .Undefined || val is .Null {
+        return http.Response.empty(204u16)
+    }
+    http.Response.text(200u16, vm.to_str(val))
+}
+
+priv fn eval_allow_in_vm(mut vm: runnable.Vm, host: str, allow_handle: runnable.Handle) -> bool needs { std.sys.Clock } {
+    provide { RuntimeHost } {
+        let h_arg = vm.str_val(host.clone()) catch { _ => return false }
+        let cb = vm.get(allow_handle) catch { _ => return false }
+        let res = vm.call(cb, [h_arg]) catch { _ => return false }
+        is_truthy(res)
+    }
+}
+
+priv fn run_route_in_vm(
+    mut vm: runnable.Vm,
+    req: http.Request,
+    host: str,
+    path: str,
+    query: str,
+    params: Vec<(str, str)>,
+    handler_h: runnable.Handle,
+) -> http.Response needs { std.sys.Clock } {
+    provide { RuntimeHost } {
+        let js_req = build_js_request(mut vm, req, host, path, query, params) catch { e =>
+            return http.Response.text(500u16, "Script error: ${e.message()}")
+        }
+        let cb = vm.get(handler_h) catch { e =>
+            return http.Response.text(500u16, "Script error: ${e.message()}")
+        }
+        let res = vm.call(cb, [js_req]) catch { e =>
+            return http.Response.text(500u16, "Script error: ${e.message()}")
+        }
+        value_to_response(vm, res) catch { e =>
+            http.Response.text(500u16, "Script error: ${e.message()}")
+        }
+    }
+}
+
+priv enum Plan {
+    NotFound,
+    Forbidden,
+    Redirect { status: u16, location: str, headers: Vec<(str, str)> },
+    Handled { resp: http.Response, headers: Vec<(str, str)> },
+    Static { root: str, cache_control: Option<str>, headers: Vec<(str, str)> },
+}
+
+/// Unified request pipeline shared by HTTP and HTTPS listeners.
+/// Holds the ServerState lock only for routing (and script route execution),
+/// releasing it before any static disk I/O or gzip compression.
+pub fn dispatch_request(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let raw_host = req.header("host") ?? ""
+    let host = normalize_host(raw_host)
+    let path = std.text.from_utf8_slice(req.path()) catch { _ => "/" }
+    let query = std.text.from_utf8_slice(req.query()) catch { _ => "" }
+
+    let plan = state.with_mutex() { st =>
+        let .Some(m) = st.table.match_host(host) else {
+            return Plan.NotFound
+        }
+        let idx = m.site_idx
+        let host_caps = m.captures
+        let decl = st.table.sites[idx].decl.clone()
+
+        // 1. Optional allow(host) gatekeeper
+        if st.table.sites[idx].allow_fn is .Some(allow_handle) {
+            let vm_opt = std.mem.replace(mut st.table.sites[idx].vm, .None)
+            if vm_opt is .Some(vm) {
+                let allowed = eval_allow_in_vm(mut vm, host, allow_handle)
+                st.table.sites[idx].vm = .Some(move vm)
+                if !allowed {
+                    return Plan.Forbidden
+                }
+            }
+        }
+
+        // 2. Native redirects
+        for i in 0..decl.redirects.len() {
+            if decl.redirects[i].match_path(path) is .Some(loc) {
+                let expanded = expand_host_template(loc, host, host_caps)
+                return Plan.Redirect {
+                    status: decl.redirects[i].status,
+                    location: expanded,
+                    headers: decl.headers,
+                }
+            }
+        }
+
+        // 3. Script routes
+        let req_method = req.method()
+        let matched_route: Option<(runnable.Handle, Vec<(str, str)>)> = .None
+        for i in 0..st.table.sites[idx].routes.len() {
+            let rt = st.table.sites[idx].routes[i]
+            let method_ok = rt.method == req_method || (rt.method == http.Method.Get && req_method == http.Method.Head)
+            if method_ok {
+                if rt.pattern.matches(path) is .Some(route_caps) {
+                    matched_route = .Some((rt.handler, move route_caps))
+                    break
+                }
+            }
+        }
+
+        if matched_route is .Some((handler_h, route_caps)) {
+            // Merge host captures and route captures (route params win on collision)
+            let all_params = host_caps.clone()
+            for i in 0..route_caps.len() {
+                all_params.push(route_caps[i].clone())
+            }
+            let vm_opt = std.mem.replace(mut st.table.sites[idx].vm, .None)
+            if vm_opt is .Some(vm) {
+                let resp = run_route_in_vm(mut vm, req, host, path, query, all_params, handler_h)
+                st.table.sites[idx].vm = .Some(move vm)
+                return Plan.Handled { resp: move resp, headers: decl.headers }
+            }
+        }
+
+        // 4. Static file serving plan (executed outside the mutex!)
+        if decl.root is .Some(root_tmpl) {
+            let resolved_root = expand_host_template(root_tmpl, host, host_caps)
+            return Plan.Static {
+                root: resolved_root,
+                cache_control: decl.cache_control,
+                headers: decl.headers,
+            }
+        }
+
+        Plan.NotFound
+    }
+
+    match plan {
+        .NotFound => http.Response.text(404u16, "Not Found"),
+        .Forbidden => http.Response.text(403u16, "Forbidden"),
+        .Redirect { status, location, headers } => {
+            let resp = http.Response.empty(status).with_header("Location", location)
+            apply_site_headers(move resp, headers)
+        }
+        .Handled { resp, headers } => {
+            let with_hdrs = apply_site_headers(move resp, headers)
+            maybe_gzip_response(req, move with_hdrs)
+        }
+        .Static { root, cache_control, headers } => {
+            let opts = http.FileOptions {
+                index: .Some("index.html"),
+                cache_control: cache_control,
+                symlinks: .Forbid,
+                redirect_trailing_slash: true,
+                nosniff: true,
+                sniff_content_type: true,
+            }
+            let resp = http.serve_file(std.path.OsPath.from_str(root), path, req, opts)
+            let with_hdrs = apply_site_headers(move resp, headers)
+            maybe_gzip_response(req, move with_hdrs)
+        }
+    }
+}
+
+/// http.ConnHandler layer for Blood's non-blocking HTTP/1.1 reactor.
+pub layer RunwayConnHandler(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.ConnHandler needs { std.sys.Fs, std.sys.Clock } {
+    fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let rx_copy = std.bytes.Bytes.with_capacity(rx.len)
+        rx_copy.push_bytes(rx)
+        let http_req = http.Request.from_wire(req, move rx_copy)
+        let body_mode = if http_req.method() == http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+        let resp = dispatch_request(state, http_req)
+        http.write_response(mut tx, move resp, date, close, body_mode)
+    }
+}
