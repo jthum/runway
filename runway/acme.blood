@@ -1,0 +1,577 @@
+namespace runway
+
+/// ACME client configuration (optional; active when directory_url is non-empty).
+pub struct AcmeConfig {
+    pub directory_url: str = "",
+    pub data_dir: str = "./acme-data",
+    pub ca_cert_path: Option<str> = .None,
+}
+
+// --- Base64url (RFC 4648 §5, no padding) & PEM decoding ---
+
+priv fn b64url_char(v: u8) -> u8 {
+    if v < 26u8 { return 'A' + v }
+    if v < 52u8 { return 'a' + (v - 26u8) }
+    if v < 62u8 { return '0' + (v - 52u8) }
+    if v == 62u8 { return '-' }
+    '_'
+}
+
+pub fn base64url_encode(data: [u8]) -> str {
+    let n = data.len
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0
+    while i + 3u64 <= n {
+        let b0 = data[i].to_u64()
+        let b1 = data[i + 1u64].to_u64()
+        let b2 = data[i + 2u64].to_u64()
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(b64url_char(((triple >> 18u64) & 63u64).to_u8()))
+        out.push_byte(b64url_char(((triple >> 12u64) & 63u64).to_u8()))
+        out.push_byte(b64url_char(((triple >> 6u64) & 63u64).to_u8()))
+        out.push_byte(b64url_char((triple & 63u64).to_u8()))
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let b0 = data[i].to_u64()
+        out.push_byte(b64url_char(((b0 >> 2u64) & 63u64).to_u8()))
+        out.push_byte(b64url_char(((b0 << 4u64) & 63u64).to_u8()))
+    } else if rem == 2u64 {
+        let b0 = data[i].to_u64()
+        let b1 = data[i + 1u64].to_u64()
+        let pair = (b0 << 8u64) | b1
+        out.push_byte(b64url_char(((pair >> 10u64) & 63u64).to_u8()))
+        out.push_byte(b64url_char(((pair >> 4u64) & 63u64).to_u8()))
+        out.push_byte(b64url_char(((pair << 2u64) & 63u64).to_u8()))
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn b64_dec_val(b: u8) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' { return .Some(b - 'A') }
+    if b >= 'a' && b <= 'z' { return .Some(b - 'a' + 26u8) }
+    if b >= '0' && b <= '9' { return .Some(b - '0' + 52u8) }
+    if b == '+' || b == '-' { return .Some(62u8) }
+    if b == '/' || b == '_' { return .Some(63u8) }
+    .None
+}
+
+/// Decodes the first PEM certificate block into DER bytes.
+pub fn pem_first_der(pem: str) -> Option<Vec<u8>> {
+    let lines = pem.lines()
+    let in_block = false
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let out: Vec<u8> = []
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("-----BEGIN ") {
+            in_block = true
+            continue
+        }
+        if line.starts_with("-----END ") {
+            if in_block { break }
+            continue
+        }
+        if !in_block { continue }
+        for j in 0..line.len() {
+            let ch = line.byte(j)
+            if ch == '=' { break }
+            if b64_dec_val(ch) is .Some(v) {
+                acc = (acc << 6u64) | v.to_u64()
+                bits += 6u64
+                if bits >= 8u64 {
+                    bits -= 8u64
+                    out.push(((acc >> bits) & 255u64).to_u8())
+                }
+            }
+        }
+    }
+    if out.is_empty() { return .None }
+    .Some(move out)
+}
+
+// --- ASN.1 DER helpers ---
+
+priv fn der_tlv(tag: u8, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(tag)
+    let len = content.len
+    if len < 128u64 {
+        out.push(len.to_u8())
+    } else if len < 256u64 {
+        out.push(0x81u8)
+        out.push(len.to_u8())
+    } else {
+        out.push(0x82u8)
+        out.push(((len >> 8u64) & 255u64).to_u8())
+        out.push((len & 255u64).to_u8())
+    }
+    for i in 0..len { out.push(content[i]) }
+    out
+}
+
+priv fn der_seq(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for i in 0..parts.len() {
+        for j in 0..parts[i].len() {
+            body.push(parts[i][j])
+        }
+    }
+    der_tlv(0x30u8, body.view_of())
+}
+
+priv fn der_set(item: Vec<u8>) -> Vec<u8> {
+    der_tlv(0x31u8, item.view_of())
+}
+
+priv fn der_bit_string(bytes: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0u8)
+    for i in 0..bytes.len { body.push(bytes[i]) }
+    der_tlv(0x03u8, body.view_of())
+}
+
+/// Converts a DER-encoded ECDSA P-256 signature (SEQUENCE { INTEGER r, INTEGER s })
+/// into the 64-byte raw r || s format required by JWS ES256 (RFC 7515).
+pub fn der_ecdsa_to_raw64(der: [u8]) -> Option<[u8; 64]> {
+    if der.len < 8u64 || der[0] != 0x30u8 { return .None }
+    let pos: u64 = 2u64
+    if der[1] >= 0x80u8 {
+        let lb = (der[1] & 0x7fu8).to_u64()
+        pos = 2u64 + lb
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for part in 0..2u64 {
+        if pos + 2u64 > der.len || der[pos] != 0x02u8 { return .None }
+        let ilen = der[pos + 1u64].to_u64()
+        pos += 2u64
+        if pos + ilen > der.len { return .None }
+        let start = pos
+        let len = ilen
+        // Strip leading 0x00 sign-padding byte(s)
+        while len > 32u64 && der[start] == 0u8 {
+            start += 1u64
+            len -= 1u64
+        }
+        if len > 32u64 { return .None }
+        let dst_off = part * 32u64 + (32u64 - len)
+        for j in 0..len {
+            out[dst_off + j] = der[start + j]
+        }
+        pos += ilen
+    }
+    .Some(out)
+}
+
+// --- P-256 keys, JWK, JWS ES256, and PKCS#10 DER CSR ---
+
+pub fn generate_p256_key() -> [u8; 32] needs { std.sys.Random } {
+    loop {
+        let raw = std.sys.Random.bytes(32u64) catch { _ => [] }
+        if raw.len() < 32u64 { continue }
+        let d: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 { d[i] = raw[i] }
+        if tls.p256_scalar_valid(d) {
+            return d
+        }
+    }
+    [1u8; 32]
+}
+
+/// Returns the canonical RFC 7638 JWK JSON string for a P-256 private key.
+pub fn jwk_p256_json(key: [u8; 32]) -> str {
+    let pub_buf = std.bytes.Bytes.with_capacity(65u64)
+    tls.p256_public(key, mut pub_buf)
+    let v = pub_buf.view_of()
+    let x = base64url_encode(v[1..33])
+    let y = base64url_encode(v[33..65])
+    "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"$x\",\"y\":\"$y\"}"
+}
+
+/// Returns the RFC 7638 JWK thumbprint (base64url(SHA-256(canonical JWK))).
+pub fn jwk_thumbprint(key: [u8; 32]) -> str {
+    let jwk = jwk_p256_json(key)
+    let digest = std.crypto.sha256(std.bytes.of_str(jwk).view_of())
+    base64url_encode(digest)
+}
+
+/// Signs an ACME flattened JSON JWS with ES256.
+pub fn sign_jws_es256(key: [u8; 32], protected_json: str, payload_json: str) -> Option<str> {
+    let prot_b64 = base64url_encode(std.bytes.of_str(protected_json).view_of())
+    let pay_b64 = if payload_json.is_empty() { "" } else { base64url_encode(std.bytes.of_str(payload_json).view_of()) }
+    let signing_input = "$prot_b64.$pay_b64"
+    let digest = std.crypto.sha256(std.bytes.of_str(signing_input).view_of())
+    let der_sig = tls.ecdsa_p256_sign(key, digest)
+    let .Some(raw64) = der_ecdsa_to_raw64(der_sig.view_of()) else { return .None }
+    let sig_b64 = base64url_encode(raw64)
+    .Some("{\"protected\":\"$prot_b64\",\"payload\":\"$pay_b64\",\"signature\":\"$sig_b64\"}")
+}
+
+/// Builds a DER-encoded PKCS#10 CSR for a P-256 key and one or more DNS names (SAN).
+pub fn build_csr_der(key: [u8; 32], domains: Vec<str>) -> Option<Vec<u8>> {
+    if domains.is_empty() { return .None }
+
+    // version INTEGER 0
+    let version = der_tlv(0x02u8, [0u8])
+
+    // subject: SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String domains[0] } } }
+    let oid_cn = der_tlv(0x06u8, [0x55u8, 0x04u8, 0x03u8])
+    let cn_val = der_tlv(0x0cu8, std.bytes.of_str(domains[0]).view_of())
+    let subject = der_seq([der_set(der_seq([move oid_cn, move cn_val]))])
+
+    // subjectPKInfo: SEQUENCE { SEQUENCE { OID ecPublicKey, OID prime256v1 }, BIT STRING pubkey }
+    let oid_ec = der_tlv(0x06u8, [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8])
+    let oid_p256 = der_tlv(0x06u8, [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8])
+    let pub_buf = std.bytes.Bytes.with_capacity(65u64)
+    tls.p256_public(key, mut pub_buf)
+    let spki = der_seq([der_seq([move oid_ec, move oid_p256]), der_bit_string(pub_buf.view_of())])
+
+    // attributes [0] IMPLICIT: extensionRequest (1.2.840.113549.1.9.14) -> subjectAltName (2.5.29.17)
+    let san_entries: Vec<Vec<u8>> = []
+    for i in 0..domains.len() {
+        san_entries.push(der_tlv(0x82u8, std.bytes.of_str(domains[i]).view_of()))
+    }
+    let san_seq = der_seq(san_entries)
+    let oid_san = der_tlv(0x06u8, [0x55u8, 0x1du8, 0x11u8])
+    let san_ext = der_seq([move oid_san, der_tlv(0x04u8, san_seq.view_of())])
+    let exts = der_seq([move san_ext])
+    let oid_ext_req = der_tlv(0x06u8, [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x09u8, 0x0eu8])
+    let attr = der_seq([move oid_ext_req, der_set(exts)])
+    let attrs_ctx0 = der_tlv(0xa0u8, attr.view_of())
+
+    let cri = der_seq([move version, move subject, move spki, move attrs_ctx0])
+
+    // Sign CertificationRequestInfo with ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+    let digest = std.crypto.sha256(cri.view_of())
+    let sig_der = tls.ecdsa_p256_sign(key, digest)
+    let oid_ecdsa_sha256 = der_tlv(0x06u8, [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x02u8])
+    let sig_alg = der_seq([move oid_ecdsa_sha256])
+
+    .Some(der_seq([move cri, move sig_alg, der_bit_string(sig_der.view_of())]))
+}
+
+// --- Custom TLS roots layer for private/local ACME CAs (e.g. Pebble) ---
+
+priv layer CustomTlsRoots(pem: std.bytes.Bytes): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        std.sys.RootSource.Pem { bytes: pem.clone() }
+    }
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    let f = v.get(key) catch { _ => return .None }
+    f.as_str()
+}
+
+priv fn acme_post(
+    url: str,
+    jws_body: str,
+) -> Option<(u16, Option<str>, Option<str>, str)> needs { http.Client, std.sys.Stdio } {
+    let body_vec = std.bytes.of_str(jws_body)
+    let req = http.ClientRequest.post(url)
+        .with_bytes_body(move body_vec)
+        .with_header("Content-Type", "application/jose+json") catch { _ => return .None }
+    let resp = http.Client.execute(req) catch { e => {
+        let _ = std.sys.Stdio.write_err_bytes("[runway] acme post $url failed: ${e.describe()}\n") catch { _ => () }
+        return .None
+    } }
+    let nonce = resp.header("replay-nonce")
+    let loc = resp.header("location")
+    let text = resp.text() catch { _ => "" }
+    if resp.status >= 400u16 {
+        let _ = std.sys.Stdio.write_err_bytes("[runway] acme HTTP ${resp.status} from $url: $text\n") catch { _ => () }
+    }
+    .Some((resp.status, nonce, loc, text))
+}
+
+priv fn acme_fetch_nonce(new_nonce_url: str) -> Option<str> needs { http.Client } {
+    let req = http.ClientRequest.head(new_nonce_url)
+    let resp = http.Client.execute(req) catch { _ => return .None }
+    resp.header("replay-nonce")
+}
+
+/// Checks if an existing PEM certificate file is valid for at least 30 more days.
+pub fn cert_needs_renewal(cert_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let pem = std.sys.Fs.read_text(cert_path) catch { _ => return true }
+    let .Some(der) = pem_first_der(pem) else { return true }
+    let cert = tls.Cert.parse(der.view_of()) catch { _ => return true }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let renew_window: i64 = 30i64 * 86400i64
+    cert.not_after <= now_s + renew_window
+}
+
+priv fn load_or_create_account_key(data_dir: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } {
+    let path = "$data_dir/account.key"
+    let existing = std.sys.Fs.read(path) catch { _ => [] }
+    if existing.len() == 32u64 {
+        let k: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 { k[i] = existing[i] }
+        if tls.p256_scalar_valid(k) { return k }
+    }
+    let _ = std.sys.Fs.make_dir_all(data_dir) catch { _ => () }
+    let k = generate_p256_key()
+    let raw: Vec<u8> = []
+    for i in 0..32u64 { raw.push(k[i]) }
+    let _ = std.sys.Fs.write_atomic(path, raw.view_of()) catch { _ => () }
+    k
+}
+
+priv fn run_acme_order_http(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    cfg: AcmeConfig,
+    domains: Vec<str>,
+) -> Option<(str, str)> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if domains.is_empty() { return .None }
+    let primary = domains[0]
+
+    // 1. Fetch ACME directory
+    let dir_req = http.ClientRequest.get(cfg.directory_url)
+    let dir_resp = http.Client.execute(dir_req) catch { _ => return .None }
+    let dir_text = dir_resp.text() catch { _ => return .None }
+    let dir_json = std.json.Value.parse(dir_text) catch { _ => return .None }
+    let .Some(new_nonce_url) = json_str_field(dir_json, "newNonce") else { return .None }
+    let .Some(new_account_url) = json_str_field(dir_json, "newAccount") else { return .None }
+    let .Some(new_order_url) = json_str_field(dir_json, "newOrder") else { return .None }
+
+    // 2. Initial nonce + account registration
+    let acct_key = load_or_create_account_key(cfg.data_dir)
+    let thumb = jwk_thumbprint(acct_key)
+    let jwk = jwk_p256_json(acct_key)
+
+    let .Some(nonce) = acme_fetch_nonce(new_nonce_url) else { return .None }
+    let acct_prot = "{\"alg\":\"ES256\",\"jwk\":$jwk,\"nonce\":\"$nonce\",\"url\":\"$new_account_url\"}"
+    let .Some(acct_jws) = sign_jws_es256(acct_key, acct_prot, "{\"termsOfServiceAgreed\":true}") else { return .None }
+    let .Some((acct_st, n1, kid_opt, _)) = acme_post(new_account_url, acct_jws) else { return .None }
+    if acct_st < 200u16 || acct_st >= 300u16 { return .None }
+    let .Some(kid) = kid_opt else { return .None }
+    nonce = n1 ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+
+    // 3. Create new order
+    let id_items: Vec<str> = []
+    for i in 0..domains.len() {
+        id_items.push("{\"type\":\"dns\",\"value\":\"${domains[i]}\"}")
+    }
+    let order_payload = "{\"identifiers\":[${std.text.join(id_items, ",")}]}"
+    let ord_prot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$new_order_url\"}"
+    let .Some(ord_jws) = sign_jws_es256(acct_key, ord_prot, order_payload) else { return .None }
+    let .Some((ord_st, n2, ord_loc, ord_body)) = acme_post(new_order_url, ord_jws) else { return .None }
+    if ord_st < 200u16 || ord_st >= 300u16 { return .None }
+    let .Some(order_url) = ord_loc else { return .None }
+    nonce = n2 ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+
+    let ord_json = std.json.Value.parse(ord_body) catch { _ => return .None }
+    let .Some(finalize_url) = json_str_field(ord_json, "finalize") else { return .None }
+    let authzs = ord_json.get("authorizations") catch { _ => return .None }
+
+    // 4. Complete HTTP-01 challenge for each authorization
+    for a in 0..authzs.len() {
+        let authz_v = authzs.at(a) catch { _ => return .None }
+        let .Some(authz_url) = authz_v.as_str() else { return .None }
+
+        let aprot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$authz_url\"}"
+        let .Some(ajws) = sign_jws_es256(acct_key, aprot, "") else { return .None }
+        let .Some((_, na, _, abody)) = acme_post(authz_url, ajws) else { return .None }
+        nonce = na ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+
+        let ajson = std.json.Value.parse(abody) catch { _ => return .None }
+        if json_str_field(ajson, "status") == .Some("valid") { continue }
+
+        let challs = ajson.get("challenges") catch { _ => return .None }
+        let chall_url = ""
+        let chall_token = ""
+        for c in 0..challs.len() {
+            let cv = challs.at(c) catch { _ => continue }
+            if json_str_field(cv, "type") == .Some("http-01") {
+                chall_url = json_str_field(cv, "url") ?? ""
+                chall_token = json_str_field(cv, "token") ?? ""
+                break
+            }
+        }
+        if chall_url.is_empty() || chall_token.is_empty() { return .None }
+
+        // Publish key authorization on /.well-known/acme-challenge/<token>
+        let key_auth = "$chall_token.$thumb"
+        state.with_mutex() { st =>
+            st.acme_challenges.insert(chall_token.clone(), key_auth.clone())
+        }
+
+        // Notify ACME server to validate challenge
+        let cprot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$chall_url\"}"
+        let .Some(cjws) = sign_jws_es256(acct_key, cprot, "{}") else { return .None }
+        let .Some((_, nc, _, _)) = acme_post(chall_url, cjws) else { return .None }
+        nonce = nc ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+
+        // Poll authorization until valid
+        let authz_ok = false
+        for _poll in 0..30u64 {
+            std.sys.Clock.sleep(std.time.millis(250))
+            let pprot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$authz_url\"}"
+            let .Some(pjws) = sign_jws_es256(acct_key, pprot, "") else { break }
+            let .Some((_, np, _, pbody)) = acme_post(authz_url, pjws) else { break }
+            nonce = np ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+            let pjson = std.json.Value.parse(pbody) catch { _ => continue }
+            let st_s = json_str_field(pjson, "status") ?? ""
+            if st_s == "valid" {
+                authz_ok = true
+                break
+            }
+            if st_s == "invalid" {
+                let _ = std.sys.Stdio.write_err_bytes("[runway] acme authz invalid: $pbody\n") catch { _ => () }
+                break
+            }
+        }
+
+        state.with_mutex() { st =>
+            let _ = st.acme_challenges.remove(chall_token)
+        }
+        if !authz_ok { return .None }
+    }
+
+    // 5. Generate certificate P-256 key, build DER CSR, and finalize order
+    let cert_key = generate_p256_key()
+    let .Some(csr_der) = build_csr_der(cert_key, domains) else { return .None }
+    let csr_b64 = base64url_encode(csr_der.view_of())
+    let fin_prot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$finalize_url\"}"
+    let .Some(fin_jws) = sign_jws_es256(acct_key, fin_prot, "{\"csr\":\"$csr_b64\"}") else { return .None }
+    let .Some((fin_st, nf, _, _)) = acme_post(finalize_url, fin_jws) else { return .None }
+    if fin_st < 200u16 || fin_st >= 300u16 { return .None }
+    nonce = nf ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+
+    // 6. Poll order until valid & get certificate URL
+    let cert_url = ""
+    for _poll in 0..30u64 {
+        std.sys.Clock.sleep(std.time.millis(250))
+        let oprot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$order_url\"}"
+        let .Some(ojws) = sign_jws_es256(acct_key, oprot, "") else { break }
+        let .Some((_, no, _, obody)) = acme_post(order_url, ojws) else { break }
+        nonce = no ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+        let ojson = std.json.Value.parse(obody) catch { _ => continue }
+        let st_s = json_str_field(ojson, "status") ?? ""
+        if st_s == "valid" {
+            cert_url = json_str_field(ojson, "certificate") ?? ""
+            break
+        }
+        if st_s == "invalid" { break }
+    }
+    if cert_url.is_empty() { return .None }
+
+    // 7. Download certificate chain PEM
+    let dl_prot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$cert_url\"}"
+    let .Some(dl_jws) = sign_jws_es256(acct_key, dl_prot, "") else { return .None }
+    let .Some((dl_st, _, _, cert_pem)) = acme_post(cert_url, dl_jws) else { return .None }
+    if dl_st < 200u16 || dl_st >= 300u16 || !cert_pem.contains("BEGIN CERTIFICATE") { return .None }
+
+    // 8. Persist cert.pem and key.pem to <data_dir>/<primary>/
+    let key_pem_vec = tls.p256_pkcs8_pem(cert_key) catch { _ => return .None }
+    let site_dir = "${cfg.data_dir}/$primary"
+    let _ = std.sys.Fs.make_dir_all(site_dir) catch { _ => () }
+    let cert_path = "$site_dir/cert.pem"
+    let key_path = "$site_dir/key.pem"
+    let _ = std.sys.Fs.write_atomic(cert_path, std.bytes.of_str(cert_pem).view_of()) catch { _ => return .None }
+    let _ = std.sys.Fs.write_atomic(key_path, key_pem_vec.view_of()) catch { _ => return .None }
+    .Some((cert_path, key_path))
+}
+
+/// Provisions or renews ACME HTTP-01 certificates for all exact-host sites without explicit tls().
+/// Returns true if any certificate was updated.
+pub fn acme_sync_sites(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    cfg: AcmeConfig,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+    if cfg.directory_url.is_empty() { return false }
+
+    // Collect exact-host sites needing automatic certs
+    let targets: Vec<Vec<str>> = state.with_mutex() { st =>
+        let list: Vec<Vec<str>> = []
+        for i in 0..st.table.sites.len() {
+            let decl = st.table.sites[i].decl
+            if decl.tls is .Some(_) { continue }
+            if !decl.primary_host.is_exact() { continue }
+            let doms: Vec<str> = [decl.primary_host.raw.clone()]
+            for a in 0..decl.aliases.len() {
+                if decl.aliases[a].is_exact() {
+                    doms.push(decl.aliases[a].raw.clone())
+                }
+            }
+            list.push(move doms)
+        }
+        list
+    }
+
+    let custom_ca_pem: Option<std.bytes.Bytes> = match cfg.ca_cert_path {
+        .Some(p) => {
+            let raw = std.sys.Fs.read(p) catch { _ => [] }
+            if raw.is_empty() { .None } else {
+                let b = std.bytes.Bytes.with_capacity(raw.len())
+                b.push_bytes(raw.view_of())
+                .Some(move b)
+            }
+        }
+        .None => .None,
+    }
+
+    let fetch_cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: true }
+    let updated = false
+
+    for i in 0..targets.len() {
+        let doms = targets[i]
+        let primary = doms[0]
+        let cert_path = "${cfg.data_dir}/$primary/cert.pem"
+        let key_path = "${cfg.data_dir}/$primary/key.pem"
+
+        if !cert_needs_renewal(cert_path) {
+            // Ensure site decl points to cached cert on startup
+            state.with_mutex() { st =>
+                for s in 0..st.table.sites.len() {
+                    if st.table.sites[s].decl.primary_host.raw == primary && st.table.sites[s].decl.tls is .None {
+                        st.table.sites[s].decl.tls = .Some(TlsFiles { cert_path: cert_path.clone(), key_path: key_path.clone() })
+                        updated = true
+                    }
+                }
+            }
+            continue
+        }
+
+        let _ = std.sys.Stdio.write_out("[runway] acme: obtaining HTTP-01 cert for $primary\n") catch { _ => () }
+        let res = match custom_ca_pem {
+            .Some(ca_pem) => {
+                provide { CustomTlsRoots(ca_pem), http.ClientFetch(fetch_cfg) } {
+                    run_acme_order_http(state, cfg, doms)
+                }
+            }
+            .None => {
+                provide { http.ClientFetch(fetch_cfg) } {
+                    run_acme_order_http(state, cfg, doms)
+                }
+            }
+        }
+
+        if res is .Some((cp, kp)) {
+            let _ = std.sys.Stdio.write_out("[runway] acme: obtained cert for $primary ($cp)\n") catch { _ => () }
+            state.with_mutex() { st =>
+                for s in 0..st.table.sites.len() {
+                    if st.table.sites[s].decl.primary_host.raw == primary {
+                        st.table.sites[s].decl.tls = .Some(TlsFiles { cert_path: cp.clone(), key_path: kp.clone() })
+                    }
+                }
+            }
+            updated = true
+        } else {
+            let _ = std.sys.Stdio.write_err_bytes("[runway] acme: failed to obtain cert for $primary\n") catch { _ => () }
+        }
+    }
+
+    if updated {
+        state.with_mutex() { st =>
+            let (new_tls, _) = build_tls_server(st.table)
+            let old_tls = std.mem.replace(mut st.tls_server, move new_tls)
+            match move old_tls {
+                .Some(t) => t.close(),
+                .None => (),
+            }
+        }
+    }
+    updated
+}

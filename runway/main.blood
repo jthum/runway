@@ -7,6 +7,9 @@ priv struct CliConfig {
     https_port: u16 = 0u16,
     http3: bool = true,
     reload_ms: u64 = 500u64,
+    acme_directory: str = "",
+    acme_dir: str = "./acme-data",
+    acme_ca_cert: Option<str> = .None,
 }
 
 priv fn parse_cli(args: Vec<str>) -> CliConfig {
@@ -31,6 +34,15 @@ priv fn parse_cli(args: Vec<str>) -> CliConfig {
         } else if a == "--no-http3" {
             cfg.http3 = false
             i += 1u64
+        } else if a == "--acme-directory" && i + 1u64 < args.len() {
+            cfg.acme_directory = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--acme-dir" && i + 1u64 < args.len() {
+            cfg.acme_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--acme-ca-cert" && i + 1u64 < args.len() {
+            cfg.acme_ca_cert = .Some(args[i + 1u64].clone())
+            i += 2u64
         } else if a == "--reload-ms" && i + 1u64 < args.len() {
             cfg.reload_ms = std.num.parse_u64(args[i + 1u64]) catch { _ => 500u64 }
             i += 2u64
@@ -127,7 +139,29 @@ priv fn serve_http_reactor(
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+priv fn run_acme_loop(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    cfg: AcmeConfig,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+    if cfg.directory_url.is_empty() { return }
+    // Brief delay so the HTTP listener is ready to answer HTTP-01 challenges
+    std.sys.Clock.sleep(std.time.millis(200))
+    let _ = acme_sync_sites(state, cfg)
+    // Periodic renewal check every hour
+    let elapsed_ms: u64 = 0
+    loop {
+        if stop.load(std.sync.Ordering.Relaxed) { break }
+        std.sys.Clock.sleep(std.time.millis(1000))
+        elapsed_ms += 1000u64
+        if elapsed_ms >= 3_600_000u64 {
+            elapsed_ms = 0u64
+            let _ = acme_sync_sites(state, cfg)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError } {
     let args = std.os.args()
     let cfg = parse_cli(args)
 
@@ -167,6 +201,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
     log_out("listening HTTP on ${cfg.bind}:${cfg.http_port} ($site_count sites from ${cfg.sites_dir})")
 
     let reload_ms = cfg.reload_ms
+    let acme_cfg = AcmeConfig {
+        directory_url: cfg.acme_directory.clone(),
+        data_dir: cfg.acme_dir.clone(),
+        ca_cert_path: cfg.acme_ca_cert.clone(),
+    }
     if cfg.https_port > 0u16 {
         let https_fd = http.listen_on(bind_addr, cfg.https_port)?
         defer std.sys.Net.close_quiet(move https_fd)
@@ -178,8 +217,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
 
         let stop = std.sync.Atomic.new(false)
         let h3_addr = parse_socket_addr(cfg.bind, cfg.https_port)
-        provide { std.tasks.PoolTasks, quic.Native } {
+        provide { std.tasks.PoolTasks, quic.Native, http.DnsLookup } {
             scope {
+                let t_acme = fork {
+                    let state_a = state.share()
+                    defer release_state(move state_a)
+                    run_acme_loop(state_a, acme_cfg, stop)
+                }
                 let t_reload = fork {
                     let state_r = state.share()
                     defer release_state(move state_r)
@@ -202,6 +246,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
                     t_reload.join_ok()
                     t_https.join_ok()
                     t_h3.join_ok()
+                    t_acme.join_ok()
                     fail e
                 } }
                 let _ = http_res
@@ -209,6 +254,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
                 t_reload.join_ok()
                 t_https.join_ok()
                 t_h3.join_ok()
+                t_acme.join_ok()
             }
         }
     } else {

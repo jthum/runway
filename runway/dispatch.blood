@@ -6,6 +6,7 @@ pub linear struct ServerState {
     pub table: SiteTable,
     pub tls_server: Option<tls.TlsServer> = .None,
     pub alt_svc: Option<str> = .None,
+    pub acme_challenges: Map<str, str> = Map.new(),
 }
 
 pub fn with_alt_svc(state: std.sync.Shared<std.sync.Mutex<ServerState>>, move resp: http.Response) -> http.Response {
@@ -234,6 +235,16 @@ pub fn dispatch_request(
     let host = normalize_host(raw_host)
     let path = std.text.from_utf8_slice(req.path()) catch { _ => "/" }
     let query = std.text.from_utf8_slice(req.query()) catch { _ => "" }
+
+    // ACME HTTP-01 challenge responder (/.well-known/acme-challenge/<token>)
+    let acme_prefix = "/.well-known/acme-challenge/"
+    if path.starts_with(acme_prefix) {
+        let token = path[acme_prefix.len()..path.len()].clone()
+        let key_auth = state.with_mutex() { st => st.acme_challenges.lookup(token) }
+        if key_auth is .Some(ka) {
+            return http.Response.text(200u16, ka)
+        }
+    }
 
     let plan = state.with_mutex() { st =>
         let .Some(m) = st.table.match_host(host) else {

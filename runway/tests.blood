@@ -244,3 +244,33 @@ get("/", (req) => text("ok:" + req.host))
     assert(body4 == "ok:allowed.example")
     }
 }
+
+test "ACME base64url, JWK thumbprint, ES256 JWS, and PKCS#10 DER CSR" {
+    provide { std.sys.Random.Live } {
+        assert(base64url_encode(std.bytes.of_str("hello").view_of()) == "aGVsbG8")
+        assert(base64url_encode(std.bytes.of_str("hi").view_of()) == "aGk")
+
+        let key = generate_p256_key()
+        assert(tls.p256_scalar_valid(key))
+        let jwk = jwk_p256_json(key)
+        assert(jwk.contains("\"crv\":\"P-256\""))
+        assert(jwk.contains("\"kty\":\"EC\""))
+
+        let thumb = jwk_thumbprint(key)
+        assert(thumb.len() == 43u64)
+
+        let .Some(jws) = sign_jws_es256(key, "{\"alg\":\"ES256\"}", "{\"ok\":true}") else {
+            assert(false)
+            return
+        }
+        assert(jws.contains("\"protected\":"))
+        assert(jws.contains("\"signature\":"))
+
+        let .Some(csr) = build_csr_der(key, ["example.test", "www.example.test"]) else {
+            assert(false)
+            return
+        }
+        assert(csr.len() > 120u64)
+        assert(csr[0] == 0x30u8)
+    }
+}
