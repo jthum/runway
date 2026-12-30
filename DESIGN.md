@@ -111,7 +111,7 @@ Pipeline (shared by HTTP/1.1, HTTPS/1.1, and HTTP/2):
 
 ## 6. Hot-Reload & Security Model
 
-- **Hot-reload:** Background loop polls `sites/` (default 500 ms, `--reload-ms 0` to disable) tracking `(filename, mtime, size)`. Unchanged sites keep their live VM; modified files compile in isolation so broken edits never take down healthy sites. Swaps `SiteTable` and rebuilds `TlsServer` atomically.
+- **Hot-reload:** Background loop polls `sites/` (default 500 ms, `--reload-ms 0` to disable) tracking `(filename, mtime, size)`. Unchanged sites keep their live VM; modified files compile in isolation so broken edits never take down healthy sites. Swaps `SiteTable` and rebuilds the TLS server atomically.
 - **Strict sandbox:** Sites run under `runnable.Host.Strict` with only the `server` capability module mounted. Per-VM limits: `max_steps` (100,000), `max_memory_bytes` (1 MiB), `max_call_depth` (64), `max_duration_ms` (50 ms).
 - **Path traversal defense:** `http.serve_file` blocks `..` escapes and symlinks; captured host labels are restricted to `[a-z0-9-]`.
 

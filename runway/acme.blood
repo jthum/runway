@@ -479,7 +479,7 @@ priv fn run_acme_order_http(
 pub fn acme_sync_sites(
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
     cfg: AcmeConfig,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, tls.Tls } {
     if cfg.directory_url.is_empty() { return false }
 
     // Collect exact-host sites needing automatic certs
@@ -568,7 +568,7 @@ pub fn acme_sync_sites(
             let (new_tls, _) = build_tls_server(st.table)
             let old_tls = std.mem.replace(mut st.tls_server, move new_tls)
             match move old_tls {
-                .Some(t) => t.close(),
+                .Some(t) => tls.Tls.close_server(move t),
                 .None => (),
             }
         }

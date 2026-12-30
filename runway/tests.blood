@@ -159,7 +159,7 @@ test "bad site config fails cleanly with LoadError" {
 }
 
 test "dispatch_request runs script routes, redirects, and allow gatekeeper" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, tls.Unaudited } {
     let table = SiteTable.new()
     let app_src = """
 redirect("/old/*", "/new/*", 301)

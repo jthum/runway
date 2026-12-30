@@ -1,6 +1,6 @@
 Workspace {
     members: ["runway", "deps/runnable"]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
     ]
 }

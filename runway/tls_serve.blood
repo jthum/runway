@@ -1,8 +1,8 @@
 namespace runway
 
-/// Builds a tls.TlsServer with SNI identities for every site that declares tls(cert, key).
-/// Returns (Option<TlsServer>, errors). Bad cert files are reported without blocking other sites.
-pub fn build_tls_server(table: SiteTable) -> (Option<tls.TlsServer>, Vec<LoadError>) needs { std.sys.Fs } {
+/// Builds a tls.Server with SNI identities for every site that declares tls(cert, key).
+/// Returns (Option<tls.Server>, errors). Bad cert files are reported without blocking other sites.
+pub fn build_tls_server(table: SiteTable) -> (Option<tls.Server>, Vec<LoadError>) needs { std.sys.Fs, tls.Tls } {
     let identities = Vec.new_linear<tls.ServerIdentity>()
     let errors: Vec<LoadError> = []
 
@@ -48,7 +48,7 @@ pub fn build_tls_server(table: SiteTable) -> (Option<tls.TlsServer>, Vec<LoadErr
         fallback: .Some(0u64),
         alpn: ["h2", "http/1.1"],
     }
-    let srv = tls.TlsServer.from_config(move cfg) catch { _ => {
+    let srv = tls.Tls.open_server(move cfg) catch { _ => {
         errors.push(LoadError { filename: "tls", message: "failed to build TLS server config" })
         return (.None, move errors)
     } }
@@ -97,14 +97,17 @@ priv fn drive_tls_handshake(
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
     mut poller: std.sys.Poller,
     move fd: std.os.Fd,
-) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let _ = std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
     let _ = std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => () }
     let seed = random_seed32()
     let start_ms = std.sys.Clock.now() / 1_000_000u64
     let hs_opt: Option<tls.io.Handshake> = state.with_mutex() { st =>
         if st.tls_server is .Some(tls_srv) {
-            .Some(tls.io.Handshake.server(tls_srv, move fd, seed, start_ms, 5000u64))
+            let made: Option<tls.io.Handshake> = try {
+                .Some(tls.io.Handshake.server(tls_srv, move fd, seed, start_ms, 5000u64)?)
+            } catch { _ => .None }
+            made
         } else {
             std.sys.Net.close_quiet(move fd)
             .None
@@ -130,7 +133,7 @@ pub fn write_all_tls(
     mut poller: std.sys.Poller,
     move stream: tls.io.Stream,
     data: [u8],
-) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let pos: u64 = 0
     let s = move stream
     let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 10000u64
@@ -179,7 +182,7 @@ priv fn serve_tls_h1(
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
     mut poller: std.sys.Poller,
     move stream: tls.io.Stream,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     let s = move stream
     let rx = std.bytes.Bytes.with_capacity(4096u64)
     let req_count: u64 = 0
@@ -308,7 +311,7 @@ priv fn serve_tls_h1(
 pub fn handle_tls_connection(
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
     move fd: std.os.Fd,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls } {
     let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
     let .Some(poller) = poller_opt else {
         std.sys.Net.close_quiet(move fd)
@@ -330,7 +333,7 @@ pub fn run_https_pool(
     listener: std.os.Fd,
     stop: std.sync.Atomic<bool>,
     workers: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     let _ = std.sys.Net.set_nonblocking(listener, true) catch { _ => () }
     let listen_poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
     let .Some(listen_poller) = listen_poller_opt else { return }

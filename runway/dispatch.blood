@@ -4,19 +4,19 @@ namespace runway
 pub linear struct ServerState {
     pub sites_dir: str,
     pub table: SiteTable,
-    pub tls_server: Option<tls.TlsServer> = .None,
+    pub tls_server: Option<tls.Server> = .None,
     pub acme_challenges: Map<str, str> = Map.new(),
 }
 
-pub fn ServerState.close(move st: ServerState) {
+pub fn ServerState.close(move st: ServerState) needs { tls.Tls } {
     let ServerState { tls_server, .. } = move st
     match move tls_server {
-        .Some(t) => t.close(),
+        .Some(t) => tls.Tls.close_server(move t),
         .None => (),
     }
 }
 
-pub fn release_state(move s: std.sync.Shared<std.sync.Mutex<ServerState>>) {
+pub fn release_state(move s: std.sync.Shared<std.sync.Mutex<ServerState>>) needs { tls.Tls } {
     std.sync.Shared.release_mutex_with(move s) { move st => st.close() }
 }
 
@@ -324,6 +324,7 @@ pub fn dispatch_request(
                 index: .Some("index.html"),
                 cache_control: cache_control,
                 symlinks: .Forbid,
+                dotfiles: .WellKnown,
                 redirect_trailing_slash: true,
                 nosniff: true,
                 sniff_content_type: true,

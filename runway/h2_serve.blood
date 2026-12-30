@@ -66,7 +66,7 @@ pub fn serve_tls_h2(
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
     mut poller: std.sys.Poller,
     move stream: tls.io.Stream,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     let s = move stream
     let out = std.bytes.Bytes.with_capacity(4096u64)
     let h2 = http.H2Conn.open(http.H2Role.Server, http.H2Config {}, mut out)
