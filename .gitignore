@@ -7,3 +7,7 @@ runway-optz-stripped
 # Generated local test certificates
 certs/*.crt
 certs/*.key
+
+# ACME account and certificate keys
+acme-data/
+*.key

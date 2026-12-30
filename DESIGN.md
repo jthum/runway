@@ -22,7 +22,7 @@ Runway starts from three first principles:
 Runway serves all protocols through one unified `dispatch_request` pipeline:
 
 - **Plain HTTP (TCP `--port`, default `8080`):** Non-blocking epoll reactor (`http.Reactor`) with HTTP/1.1 keep-alive. Also answers ACME HTTP-01 challenges on `/.well-known/acme-challenge/<token>`.
-- **Concurrent HTTPS (TCP `--https-port`, default `8443`):** Epoll-driven (`std.sys.Poll`) non-blocking accept loop feeding a bounded channel and 64 concurrent TLS worker tasks using kernel readiness waits (zero sleep ticks) and per-site SNI certificate selection.
+- **Concurrent HTTPS (TCP `--https-port`, disabled by default):** Epoll-driven (`std.sys.Poll`) non-blocking accept loop feeding a bounded channel and 64 concurrent TLS worker tasks using kernel readiness waits (zero sleep ticks) and per-site SNI certificate selection.
   - **HTTP/2 over TLS (ALPN `h2`):** Multiplexed streams via Blood's `http.H2Conn` feeding the shared dispatch path.
   - **HTTP/1.1 keep-alive fallback (ALPN `http/1.1`):** Persistent connections (up to 1,000 requests/connection, 30 s idle timeout, pipelined-byte preservation, no forced `Connection: close`).
 
@@ -35,7 +35,7 @@ HTTPS/1.1 and HTTP/2 both call `dispatch_https` in `runway/dispatch.blood`, whic
 ## 3. Automatic HTTPS (ACME HTTP-01)
 
 Any exact-host site without an explicit `tls(cert, key)` statement is eligible for automatic ACME HTTP-01 provisioning when `--acme-directory <url>` is configured:
-- Generates and persists a P-256 account key (`<acme-dir>/account.key.pem`) and per-domain P-256 certificate keys.
+- Generates and persists a P-256 account key (`<acme-dir>/account.key`) and per-domain P-256 certificate keys.
 - Implements RFC 8555 ES256 JWS signing, JWK SHA-256 thumbprints, DER PKCS#10 CSR generation with SAN extensions, order/authorization/challenge/finalize polling, and atomic PEM persistence (`<acme-dir>/<domain>/{cert,key}.pem`).
 - Publishes key authorizations directly in-memory to the HTTP listener at `/.well-known/acme-challenge/<token>`.
 - Checks certificate expiration via `x509.parse_der` and skips re-issuance whenever > 30 days remain; renews automatically in the background (hourly check) and hot-reloads the live TLS server.

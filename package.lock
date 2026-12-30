@@ -20,6 +20,15 @@ Lock {
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
+      name: "runnable"
+      url: "https://github.com/jthum/runnable-blood.git"
+      version: "0.3.0"
+      commit: "b4ad46c7a37f267e8a020b312519ab1043408ecc"
+      hash: "blake3:00719c4ea5fb9e3ff9ab91c3615bb90f04eee89d36fe8ebcffc45643e58b8227"
+      path: "runnable"
+      caps: [.Clock]
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
