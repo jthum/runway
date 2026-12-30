@@ -265,25 +265,53 @@ priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
     f.as_str()
 }
 
-priv fn acme_post(
-    url: str,
-    jws_body: str,
-) -> Option<(u16, Option<str>, Option<str>, str)> needs { http.Client, std.sys.Stdio } {
-    let body_vec = std.bytes.of_str(jws_body)
-    let req = http.ClientRequest.post(url)
-        .with_bytes_body(move body_vec)
-        .with_header("Content-Type", "application/jose+json") catch { _ => return .None }
-    let resp = http.Client.execute(req) catch { e => {
-        let _ = std.sys.Stdio.write_err_bytes("[runway] acme post $url failed: ${e.describe()}\n") catch { _ => () }
-        return .None
-    } }
-    let nonce = resp.header("replay-nonce")
-    let loc = resp.header("location")
-    let text = resp.text() catch { _ => "" }
-    if resp.status >= 400u16 {
-        let _ = std.sys.Stdio.write_err_bytes("[runway] acme HTTP ${resp.status} from $url: $text\n") catch { _ => () }
+priv struct AcmeSession {
+    key: [u8; 32],
+    new_nonce_url: str,
+    nonce: str,
+    identity: str,
+}
+
+priv fn acme_bad_nonce(status: u16, body: str) -> bool {
+    if status != 400u16 { return false }
+    let j = std.json.Value.parse(body) catch { _ => return false }
+    json_str_field(j, "type") == .Some("urn:ietf:params:acme:error:badNonce")
+}
+
+/// Signs and sends one ACME request, retrying rejected nonces (RFC 8555 §6.5), up to 3 attempts.
+priv fn acme_post(mut acme: AcmeSession, url: str, payload: str) -> Option<(u16, Option<str>, str)> needs { http.Client, std.sys.Stdio } {
+    for attempt in 1u64..4u64 {
+        if acme.nonce.is_empty() {
+            let .Some(fresh) = acme_fetch_nonce(acme.new_nonce_url) else { return .None }
+            acme.nonce = fresh
+        }
+        let nonce = acme.nonce.clone()
+        acme.nonce = ""
+        let identity = acme.identity
+        let protected = "{\"alg\":\"ES256\",$identity,\"nonce\":\"$nonce\",\"url\":\"$url\"}"
+        let .Some(jws) = sign_jws_es256(acme.key, protected, payload) else { return .None }
+        let req = http.ClientRequest.post(url)
+            .with_bytes_body(std.bytes.of_str(jws))
+            .with_header("Content-Type", "application/jose+json") catch { _ => return .None }
+        let resp = http.Client.execute(req) catch { e => {
+            let _ = std.sys.Stdio.write_err_bytes("[runway] acme post $url failed: ${e.describe()}\n") catch { _ => () }
+            return .None
+        } }
+        if resp.header("replay-nonce") is .Some(next) {
+            acme.nonce = next.clone()
+        }
+        let loc = resp.header("location")
+        let text = resp.text() catch { _ => "" }
+        if acme_bad_nonce(resp.status, text) && attempt < 3u64 {
+            let _ = std.sys.Stdio.write_err_bytes("[runway] acme badNonce from $url; retrying\n") catch { _ => () }
+            continue
+        }
+        if resp.status >= 400u16 {
+            let _ = std.sys.Stdio.write_err_bytes("[runway] acme HTTP ${resp.status} from $url: $text\n") catch { _ => () }
+        }
+        return .Some((resp.status, loc, text))
     }
-    .Some((resp.status, nonce, loc, text))
+    .None
 }
 
 priv fn acme_fetch_nonce(new_nonce_url: str) -> Option<str> needs { http.Client } {
@@ -340,13 +368,16 @@ priv fn run_acme_order_http(
     let thumb = jwk_thumbprint(acct_key)
     let jwk = jwk_p256_json(acct_key)
 
-    let .Some(nonce) = acme_fetch_nonce(new_nonce_url) else { return .None }
-    let acct_prot = "{\"alg\":\"ES256\",\"jwk\":$jwk,\"nonce\":\"$nonce\",\"url\":\"$new_account_url\"}"
-    let .Some(acct_jws) = sign_jws_es256(acct_key, acct_prot, "{\"termsOfServiceAgreed\":true}") else { return .None }
-    let .Some((acct_st, n1, kid_opt, _)) = acme_post(new_account_url, acct_jws) else { return .None }
+    let acme = AcmeSession {
+        key: acct_key,
+        new_nonce_url: new_nonce_url.clone(),
+        nonce: dir_resp.header("replay-nonce") ?? "",
+        identity: "\"jwk\":$jwk",
+    }
+    let .Some((acct_st, kid_opt, _)) = acme_post(mut acme, new_account_url, "{\"termsOfServiceAgreed\":true}") else { return .None }
     if acct_st < 200u16 || acct_st >= 300u16 { return .None }
     let .Some(kid) = kid_opt else { return .None }
-    nonce = n1 ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+    acme.identity = "\"kid\":\"$kid\""
 
     // 3. Create new order
     let id_items: Vec<str> = []
@@ -354,12 +385,9 @@ priv fn run_acme_order_http(
         id_items.push("{\"type\":\"dns\",\"value\":\"${domains[i]}\"}")
     }
     let order_payload = "{\"identifiers\":[${std.text.join(id_items, ",")}]}"
-    let ord_prot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$new_order_url\"}"
-    let .Some(ord_jws) = sign_jws_es256(acct_key, ord_prot, order_payload) else { return .None }
-    let .Some((ord_st, n2, ord_loc, ord_body)) = acme_post(new_order_url, ord_jws) else { return .None }
+    let .Some((ord_st, ord_loc, ord_body)) = acme_post(mut acme, new_order_url, order_payload) else { return .None }
     if ord_st < 200u16 || ord_st >= 300u16 { return .None }
     let .Some(order_url) = ord_loc else { return .None }
-    nonce = n2 ?? (acme_fetch_nonce(new_nonce_url) ?? "")
 
     let ord_json = std.json.Value.parse(ord_body) catch { _ => return .None }
     let .Some(finalize_url) = json_str_field(ord_json, "finalize") else { return .None }
@@ -370,10 +398,7 @@ priv fn run_acme_order_http(
         let authz_v = authzs.at(a) catch { _ => return .None }
         let .Some(authz_url) = authz_v.as_str() else { return .None }
 
-        let aprot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$authz_url\"}"
-        let .Some(ajws) = sign_jws_es256(acct_key, aprot, "") else { return .None }
-        let .Some((_, na, _, abody)) = acme_post(authz_url, ajws) else { return .None }
-        nonce = na ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+        let .Some((_, _, abody)) = acme_post(mut acme, authz_url, "") else { return .None }
 
         let ajson = std.json.Value.parse(abody) catch { _ => return .None }
         if json_str_field(ajson, "status") == .Some("valid") { continue }
@@ -398,19 +423,13 @@ priv fn run_acme_order_http(
         }
 
         // Notify ACME server to validate challenge
-        let cprot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$chall_url\"}"
-        let .Some(cjws) = sign_jws_es256(acct_key, cprot, "{}") else { return .None }
-        let .Some((_, nc, _, _)) = acme_post(chall_url, cjws) else { return .None }
-        nonce = nc ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+        let .Some((_, _, _)) = acme_post(mut acme, chall_url, "{}") else { return .None }
 
         // Poll authorization until valid
         let authz_ok = false
         for _poll in 0..30u64 {
             std.sys.Clock.sleep(std.time.millis(250))
-            let pprot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$authz_url\"}"
-            let .Some(pjws) = sign_jws_es256(acct_key, pprot, "") else { break }
-            let .Some((_, np, _, pbody)) = acme_post(authz_url, pjws) else { break }
-            nonce = np ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+            let .Some((_, _, pbody)) = acme_post(mut acme, authz_url, "") else { break }
             let pjson = std.json.Value.parse(pbody) catch { _ => continue }
             let st_s = json_str_field(pjson, "status") ?? ""
             if st_s == "valid" {
@@ -433,20 +452,14 @@ priv fn run_acme_order_http(
     let cert_key = generate_p256_key()
     let .Some(csr_der) = build_csr_der(cert_key, domains) else { return .None }
     let csr_b64 = base64url_encode(csr_der.view_of())
-    let fin_prot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$finalize_url\"}"
-    let .Some(fin_jws) = sign_jws_es256(acct_key, fin_prot, "{\"csr\":\"$csr_b64\"}") else { return .None }
-    let .Some((fin_st, nf, _, _)) = acme_post(finalize_url, fin_jws) else { return .None }
+    let .Some((fin_st, _, _)) = acme_post(mut acme, finalize_url, "{\"csr\":\"$csr_b64\"}") else { return .None }
     if fin_st < 200u16 || fin_st >= 300u16 { return .None }
-    nonce = nf ?? (acme_fetch_nonce(new_nonce_url) ?? "")
 
     // 6. Poll order until valid & get certificate URL
     let cert_url = ""
     for _poll in 0..30u64 {
         std.sys.Clock.sleep(std.time.millis(250))
-        let oprot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$order_url\"}"
-        let .Some(ojws) = sign_jws_es256(acct_key, oprot, "") else { break }
-        let .Some((_, no, _, obody)) = acme_post(order_url, ojws) else { break }
-        nonce = no ?? (acme_fetch_nonce(new_nonce_url) ?? "")
+        let .Some((_, _, obody)) = acme_post(mut acme, order_url, "") else { break }
         let ojson = std.json.Value.parse(obody) catch { _ => continue }
         let st_s = json_str_field(ojson, "status") ?? ""
         if st_s == "valid" {
@@ -458,9 +471,7 @@ priv fn run_acme_order_http(
     if cert_url.is_empty() { return .None }
 
     // 7. Download certificate chain PEM
-    let dl_prot = "{\"alg\":\"ES256\",\"kid\":\"$kid\",\"nonce\":\"$nonce\",\"url\":\"$cert_url\"}"
-    let .Some(dl_jws) = sign_jws_es256(acct_key, dl_prot, "") else { return .None }
-    let .Some((dl_st, _, _, cert_pem)) = acme_post(cert_url, dl_jws) else { return .None }
+    let .Some((dl_st, _, cert_pem)) = acme_post(mut acme, cert_url, "") else { return .None }
     if dl_st < 200u16 || dl_st >= 300u16 || !cert_pem.contains("BEGIN CERTIFICATE") { return .None }
 
     // 8. Persist cert.pem and key.pem to <data_dir>/<primary>/

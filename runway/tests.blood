@@ -274,3 +274,102 @@ test "ACME base64url, JWK thumbprint, ES256 JWS, and PKCS#10 DER CSR" {
         assert(csr[0] == 0x30u8)
     }
 }
+
+priv fn acme_test_expect(body: str, nonce: str, url: str) -> bool {
+    let j = std.json.Value.parse(body) catch { _ => return false }
+    let p = json_str_field(j, "protected") ?? ""
+    let expected = "{\"alg\":\"ES256\",\"kid\":\"account\",\"nonce\":\"$nonce\",\"url\":\"$url\"}"
+    p == base64url_encode(std.bytes.of_str(expected).view_of())
+}
+
+priv layer AcmeTestClient: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let body = match req.body {
+            http.ClientBody.Bytes { data } => std.text.from_utf8_slice(data.view_of()) catch { _ => "" },
+            _ => "",
+        }
+        let url = req.url.clone()
+        let bad = "{\"type\":\"urn:ietf:params:acme:error:badNonce\"}"
+        let status: u16 = 400u16
+        let nonce = ""
+        let text = bad
+        if url == "https://acme.test/nonce" {
+            status = 200u16
+            nonce = "fetched"
+            text = ""
+        } else if url == "https://acme.test/recover" {
+            if acme_test_expect(body, "n1", url) {
+                nonce = "n2"
+            } else if acme_test_expect(body, "n2", url) {
+                status = 200u16
+                nonce = "n3"
+                text = "ok"
+            }
+        } else if url == "https://acme.test/fallback" {
+            if acme_test_expect(body, "fetched", url) {
+                status = 200u16
+                text = "ok"
+            }
+        } else if url == "https://acme.test/other" {
+            nonce = "other-nonce"
+            text = "{\"type\":\"urn:ietf:params:acme:error:malformed\"}"
+        } else {
+            nonce = "again"
+        }
+        let headers = http.ClientHeaders.new()
+        if !nonce.is_empty() { headers.append("Replay-Nonce", nonce) ?? () }
+        let reply: http.StubReply = http.StubReply.Ok { status: status, headers: move headers, body: std.bytes.of_str(text) }
+        http.ClientStubCtrl.set_default_reply(.Some(move reply))
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+priv fn acme_test_session() -> AcmeSession {
+    let key: [u8; 32] = [1u8; 32]
+    AcmeSession {
+        key: key,
+        new_nonce_url: "https://acme.test/nonce",
+        nonce: "n1",
+        identity: "\"kid\":\"account\"",
+    }
+}
+
+test "ACME retries badNonce with the latest nonce and stops after three attempts" {
+    provide { std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { AcmeTestClient } {
+            let acme = acme_test_session()
+
+            let r1 = acme_post(mut acme, "https://acme.test/recover", "{}")
+            assert(r1 is .Some((200u16, _, "ok")))
+            assert(http.ClientStubCtrl.request_count() == 2u64)
+            assert(acme.nonce == "n3")
+
+            let r2 = acme_post(mut acme, "https://acme.test/fallback", "{}")
+            assert(r2 is .Some((200u16, _, "ok")))
+            // Initial POST, one nonce fetch, one retry.
+            assert(http.ClientStubCtrl.request_count() == 5u64)
+            assert(acme.nonce == "")
+
+            let r3 = acme_post(mut acme, "https://acme.test/other", "")
+            assert(http.ClientStubCtrl.request_count() == 7u64)
+            assert(acme.nonce == "other-nonce")
+            let .Some((other_st, _, _)) = r3 else { assert(false); return }
+            assert(other_st == 400u16)
+
+            let r4 = acme_post(mut acme, "https://acme.test/always", "{}")
+            assert(http.ClientStubCtrl.request_count() == 10u64)
+            let .Some((always_st, _, _)) = r4 else { assert(false); return }
+            assert(always_st == 400u16)
+            assert(acme.nonce == "again")
+        }
+    }
+}
