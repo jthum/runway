@@ -91,21 +91,7 @@ priv fn run_reload_loop(
     }
 }
 
-priv fn run_https_loop(
-    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
-    listener: std.os.Fd,
-    stop: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    loop {
-        if stop.load(std.sync.Ordering.Relaxed) { break }
-        let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
-        let .Some(fd) = fd_opt else {
-            std.sys.Clock.sleep(std.time.millis(10))
-            continue
-        }
-        handle_tls_connection(state, move fd)
-    }
-}
+
 
 priv fn serve_http_reactor(
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
@@ -175,7 +161,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
                 let t_https = fork {
                     let state_t = state.share()
                     defer release_state(move state_t)
-                    run_https_loop(state_t, https_fd, stop)
+                    run_https_pool(state_t, https_fd, stop, 64u64)
                 }
                 let http_res = serve_http_reactor(state, http_fd, stop) catch { e => {
                     stop.store(true, std.sync.Ordering.Relaxed)
