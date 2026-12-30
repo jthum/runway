@@ -20,6 +20,30 @@ Lock {
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
+      name: "http.h3"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:cf7bcdb064aec370f216039b5c7790a481b67a03c190db989a755237af24396b"
+      path: "pkg/http/h3"
+      deps: ["http", "quic"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "quic"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:c89e175cda8b74633c0dbe0b72e1dde8eafd1f04438d5eb45b60371d7c05ea61"
+      path: "pkg/quic"
+      deps: ["tls"]
+      caps: [.Clock, .Fs, .Net]
+      allow_ffi: true
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

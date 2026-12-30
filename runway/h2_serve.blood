@@ -181,7 +181,7 @@ pub fn serve_tls_h2(
                                     let (resp, is_head) = match req_opt {
                                         .Some(req) => {
                                             let hd = req.method() == http.Method.Head
-                                            (dispatch_request(state, req), hd)
+                                            (with_alt_svc(state, dispatch_request(state, req)), hd)
                                         }
                                         .None => (http.Response.text(400u16, "Bad Request"), false),
                                     }

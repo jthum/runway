@@ -5,6 +5,7 @@ priv struct CliConfig {
     bind: str = "127.0.0.1",
     http_port: u16 = 8080u16,
     https_port: u16 = 0u16,
+    http3: bool = true,
     reload_ms: u64 = 500u64,
 }
 
@@ -27,6 +28,9 @@ priv fn parse_cli(args: Vec<str>) -> CliConfig {
             let p = std.num.parse_u64(args[i + 1u64]) catch { _ => 0u64 }
             cfg.https_port = p.to_u16()
             i += 2u64
+        } else if a == "--no-http3" {
+            cfg.http3 = false
+            i += 1u64
         } else if a == "--reload-ms" && i + 1u64 < args.len() {
             cfg.reload_ms = std.num.parse_u64(args[i + 1u64]) catch { _ => 500u64 }
             i += 2u64
@@ -42,6 +46,13 @@ priv fn parse_bind_addr(bind: str) -> u32 {
         return http.ANY_ADDR
     }
     http.LOOPBACK
+}
+
+priv fn parse_socket_addr(bind: str, port: u16) -> std.sys.SocketAddr {
+    if bind == "0.0.0.0" || bind == "*" {
+        return std.sys.SocketAddr.unspecified(port)
+    }
+    std.sys.SocketAddr.localhost(port)
 }
 
 priv fn log_err(msg: str) needs { std.sys.Stdio } {
@@ -131,10 +142,22 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
 
     let site_count = table.sites.len()
     let has_tls = tls_srv is .Some(_)
+    let h3_cfg_opt: Option<quic.ServerConfig> = if cfg.https_port > 0u16 && cfg.http3 && has_tls {
+        build_h3_quic_config(table)
+    } else {
+        .None
+    }
+    let has_h3 = h3_cfg_opt is .Some(_)
+    let alt_svc: Option<str> = if has_h3 {
+        .Some("h3=\":${cfg.https_port}\"; ma=2592000")
+    } else {
+        .None
+    }
     let state = std.sync.Shared.new_mutex(ServerState {
         sites_dir: cfg.sites_dir.clone(),
         table: move table,
         tls_server: move tls_srv,
+        alt_svc: move alt_svc,
     })
     defer release_state(move state)
 
@@ -147,11 +170,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
     if cfg.https_port > 0u16 {
         let https_fd = http.listen_on(bind_addr, cfg.https_port)?
         defer std.sys.Net.close_quiet(move https_fd)
-        let tls_note = if has_tls { "TLS ready" } else { "no certs yet" }
+        let tls_note = if has_tls { "TLS ready (h2, http/1.1)" } else { "no certs yet" }
         log_out("listening HTTPS on ${cfg.bind}:${cfg.https_port} ($tls_note)")
+        if has_h3 {
+            log_out("listening HTTP/3 (QUIC/UDP) on ${cfg.bind}:${cfg.https_port} (Alt-Svc advertised)")
+        }
 
         let stop = std.sync.Atomic.new(false)
-        provide { std.tasks.PoolTasks } {
+        let h3_addr = parse_socket_addr(cfg.bind, cfg.https_port)
+        provide { std.tasks.PoolTasks, quic.Native } {
             scope {
                 let t_reload = fork {
                     let state_r = state.share()
@@ -163,16 +190,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
                     defer release_state(move state_t)
                     run_https_pool(state_t, https_fd, stop, 64u64)
                 }
+                let t_h3 = fork {
+                    if h3_cfg_opt is .Some(qcfg) {
+                        let state_q = state.share()
+                        defer release_state(move state_q)
+                        run_h3_server(state_q, h3_addr, qcfg, stop)
+                    }
+                }
                 let http_res = serve_http_reactor(state, http_fd, stop) catch { e => {
                     stop.store(true, std.sync.Ordering.Relaxed)
                     t_reload.join_ok()
                     t_https.join_ok()
+                    t_h3.join_ok()
                     fail e
                 } }
                 let _ = http_res
                 stop.store(true, std.sync.Ordering.Relaxed)
                 t_reload.join_ok()
                 t_https.join_ok()
+                t_h3.join_ok()
             }
         }
     } else {

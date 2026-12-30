@@ -5,6 +5,17 @@ pub linear struct ServerState {
     pub sites_dir: str,
     pub table: SiteTable,
     pub tls_server: Option<tls.TlsServer> = .None,
+    pub alt_svc: Option<str> = .None,
+}
+
+pub fn with_alt_svc(state: std.sync.Shared<std.sync.Mutex<ServerState>>, move resp: http.Response) -> http.Response {
+    let alt = state.with_mutex() { st => st.alt_svc.clone() }
+    if alt is .Some(val) {
+        if resp.header("alt-svc") is .None {
+            return resp.with_header("Alt-Svc", val)
+        }
+    }
+    resp
 }
 
 pub fn ServerState.close(move st: ServerState) {
@@ -335,7 +346,7 @@ pub layer RunwayConnHandler(state: std.sync.Shared<std.sync.Mutex<ServerState>>)
         rx_copy.push_bytes(rx)
         let http_req = http.Request.from_wire(req, move rx_copy)
         let body_mode = if http_req.method() == http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
-        let resp = dispatch_request(state, http_req)
+        let resp = with_alt_svc(state, dispatch_request(state, http_req))
         http.write_response(mut tx, move resp, date, close, body_mode)
     }
 }

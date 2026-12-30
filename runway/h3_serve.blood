@@ -1,0 +1,183 @@
+namespace runway
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct H3StreamKey {
+    conn_id: u64,
+    stream_id: quic.StreamId,
+}
+
+priv struct PendingH3Req {
+    method: str,
+    path: str,
+    authority: str,
+    headers: Vec<(str, str)>,
+    body: std.bytes.Bytes,
+}
+
+/// Builds a quic.ServerConfig from the first TLS-enabled site's cert and key PEM files.
+/// Note: pkg/quic v0.0.25 ServerConfig accepts a single cert/key pair (no multi-cert SNI callback yet).
+pub fn build_h3_quic_config(table: SiteTable) -> Option<quic.ServerConfig> needs { std.sys.Fs } {
+    for i in 0..table.sites.len() {
+        let decl = table.sites[i].decl
+        let .Some(tf) = decl.tls else { continue }
+        let cert_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tf.cert_path)?) } catch { _ => .None }
+        let .Some(cert_vec) = cert_opt else { continue }
+        let key_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tf.key_path)?) } catch { _ => .None }
+        let .Some(key_vec) = key_opt else { continue }
+
+        let cert_b = std.bytes.Bytes.with_capacity(cert_vec.len())
+        cert_b.push_bytes(cert_vec.view_of())
+        let key_b = std.bytes.Bytes.with_capacity(key_vec.len())
+        key_b.push_bytes(key_vec.view_of())
+
+        return .Some(quic.ServerConfig {
+            cert_pem: move cert_b,
+            key_pem: move key_b,
+            alpn: ["h3"],
+        })
+    }
+    .None
+}
+
+priv fn dispatch_and_send_h3(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    mut srv: http.h3.Server,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    pending: PendingH3Req,
+) needs { quic.Native, std.sys.Fs, std.sys.Clock } {
+    let req_opt = build_http_request(
+        pending.method,
+        pending.path,
+        pending.authority,
+        pending.headers,
+        pending.body.view_of(),
+    )
+    let (resp, is_head) = match req_opt {
+        .Some(req) => {
+            let hd = req.method() == http.Method.Head
+            (dispatch_request(state, req), hd)
+        }
+        .None => (http.Response.text(400u16, "Bad Request"), false),
+    }
+
+    let h3_hdrs: Vec<http.h3.Header> = []
+    let date_s = http.format_date(std.sys.Clock.wall())
+    h3_hdrs.push(http.h3.Header.new("date", date_s))
+    if !resp.content_type.is_empty() {
+        h3_hdrs.push(http.h3.Header.new("content-type", resp.content_type.clone()))
+    }
+    let cl_s = "${resp.body.len()}"
+    h3_hdrs.push(http.h3.Header.new("content-length", cl_s))
+
+    let extra = parse_response_headers(resp.headers)
+    for i in 0..extra.len() {
+        let (k, v) = extra[i]
+        if k == "content-type" || k == "content-length" || k == "date" { continue }
+        h3_hdrs.push(http.h3.Header.new(k, v))
+    }
+
+    let empty: [u8; 0] = []
+    let body_slice: [u8] = if is_head { empty } else { resp.body.as_bytes() }
+    let _ = srv.send_response_bytes(conn_id, stream_id, resp.status, h3_hdrs, body_slice) catch { _ => () }
+}
+
+/// Runs the HTTP/3 (QUIC/UDP) server loop on the same port as HTTPS, feeding the shared dispatch pipeline.
+pub fn run_h3_server(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    local: std.sys.SocketAddr,
+    quic_cfg: quic.ServerConfig,
+    stop: std.sync.Atomic<bool>,
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let srv_opt: Option<http.h3.Server> = try {
+        .Some(http.h3.Server.bind(local, quic_cfg, http.h3.Config {})?)
+    } catch { _ => .None }
+    let .Some(srv) = srv_opt else {
+        let _ = std.sys.Stdio.write_err_bytes("[runway] failed to bind HTTP/3 UDP listener\n") catch { _ => () }
+        return
+    }
+    defer srv.close()
+
+    let pending_map: Map<H3StreamKey, PendingH3Req> = Map.new()
+
+    loop {
+        if stop.load(std.sync.Ordering.Relaxed) { break }
+        let _ = srv.drive_once(20u64) catch { _ => () }
+        let sent_any = false
+
+        loop {
+            let .Some(ev) = srv.next_event() else { break }
+            match ev {
+                .Headers { conn_id, stream_id, headers, fin } => {
+                    let method = "GET"
+                    let path = "/"
+                    let authority = ""
+                    let hdrs: Vec<(str, str)> = []
+                    for i in 0..headers.len() {
+                        let h = headers[i]
+                        let name = to_lower_ascii(h.name_str())
+                        let val = h.value_str()
+                        if name == ":method" {
+                            method = val
+                        } else if name == ":path" {
+                            path = val
+                        } else if name == ":authority" {
+                            authority = val
+                        } else if name == ":scheme" {
+                            // ignored
+                        } else if !name.is_empty() {
+                            hdrs.push((name, val))
+                        }
+                    }
+                    let req = PendingH3Req {
+                        method: method,
+                        path: path,
+                        authority: authority,
+                        headers: move hdrs,
+                        body: std.bytes.Bytes.new(),
+                    }
+                    if fin {
+                        dispatch_and_send_h3(state, mut srv, conn_id, stream_id, req)
+                        sent_any = true
+                    } else {
+                        let key = H3StreamKey { conn_id: conn_id, stream_id: stream_id }
+                        pending_map.insert(key, move req)
+                    }
+                }
+                .Data { conn_id, stream_id, data, fin } => {
+                    let key = H3StreamKey { conn_id: conn_id, stream_id: stream_id }
+                    if pending_map.remove(key) is .Some(req) {
+                        if req.body.len() + data.len() <= 1_048_576u64 {
+                            req.body.push_bytes(data.view_of())
+                        }
+                        srv.recycle_buf(conn_id, move data)
+                        if fin {
+                            dispatch_and_send_h3(state, mut srv, conn_id, stream_id, req)
+                            sent_any = true
+                        } else {
+                            pending_map.insert(key, move req)
+                        }
+                    } else {
+                        srv.recycle_buf(conn_id, move data)
+                    }
+                }
+                .Finished { conn_id, stream_id } => {
+                    let key = H3StreamKey { conn_id: conn_id, stream_id: stream_id }
+                    if pending_map.remove(key) is .Some(req) {
+                        dispatch_and_send_h3(state, mut srv, conn_id, stream_id, req)
+                        sent_any = true
+                    }
+                }
+                .StreamReset { conn_id, stream_id, .. } => {
+                    let key = H3StreamKey { conn_id: conn_id, stream_id: stream_id }
+                    let _ = pending_map.remove(key)
+                }
+                _ => {}
+            }
+        }
+
+        if sent_any {
+            let _ = srv.flush_all() catch { _ => () }
+        }
+    }
+}
