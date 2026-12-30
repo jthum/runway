@@ -68,8 +68,8 @@ Package {
         linux: Link {
             c_sources: ["quic_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/usr/local/include"]
-            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
-            ld_flags: ["-L/usr/local/lib"]
+            libs: ["ngtcp2_crypto_ossl", "ngtcp2", "ssl", "crypto", "z", "zstd"]
+            ld_flags: ["-L/usr/local/lib/static", "-L/usr/local/lib"]
         }
     }
     batches: [
