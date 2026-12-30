@@ -46,7 +46,7 @@ pub fn build_tls_server(table: SiteTable) -> (Option<tls.TlsServer>, Vec<LoadErr
     let cfg = tls.ServerConfig {
         identities: move identities,
         fallback: .Some(0u64),
-        alpn: ["http/1.1"],
+        alpn: ["h2", "http/1.1"],
     }
     let srv = tls.TlsServer.from_config(move cfg) catch { _ => {
         errors.push(LoadError { filename: "tls", message: "failed to build TLS server config" })
@@ -107,7 +107,7 @@ priv fn drive_tls_handshake(
     .None
 }
 
-priv fn write_all_tls(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Clock } {
+pub fn write_all_tls(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Clock } {
     let pos: u64 = 0
     let s = move stream
     let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 10000u64
@@ -274,7 +274,11 @@ pub fn handle_tls_connection(
     move fd: std.os.Fd,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let .Some(stream) = drive_tls_handshake(state, move fd) else { return }
-    serve_tls_h1(state, move stream)
+    if stream.alpn() == .Some("h2") {
+        serve_tls_h2(state, move stream)
+    } else {
+        serve_tls_h1(state, move stream)
+    }
 }
 
 /// Runs a concurrent HTTPS accept loop + worker pool using a bounded Channel<Fd>.

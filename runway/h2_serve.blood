@@ -1,0 +1,253 @@
+namespace runway
+
+priv fn bytes_to_str_lossy(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) catch { _ => "" }
+}
+
+/// Converts a protocol-neutral header list + method/path/authority/body into an http.Request
+/// so HTTP/1.1, HTTP/2, and HTTP/3 all flow through the exact same dispatch_request pipeline.
+pub fn build_http_request(
+    method: str,
+    path: str,
+    authority: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> Option<http.Request> {
+    let raw = std.bytes.Bytes.with_capacity(256u64 + body.len)
+    let m = if method.is_empty() { "GET" } else { method }
+    let p = if path.is_empty() { "/" } else { path }
+    raw.push_str("$m $p HTTP/1.1\r\n")
+
+    let has_host = false
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        let lk = to_lower_ascii(k)
+        if lk.starts_with(":") { continue }
+        if lk == "host" { has_host = true }
+        raw.push_str("$k: $v\r\n")
+    }
+    if !has_host && !authority.is_empty() {
+        raw.push_str("Host: $authority\r\n")
+    }
+    if body.len > 0u64 {
+        raw.push_str("Content-Length: ${body.len}\r\n")
+    }
+    raw.push_str("\r\n")
+    let head_end = raw.len()
+    if body.len > 0u64 {
+        raw.push_bytes(body)
+    }
+
+    let head = http.parse_head(raw.view_of(), head_end) catch { _ => return .None }
+    let wire = http.WireRequest {
+        head: head,
+        body: std.bytes.Span { off: head_end.to_u32(), len: body.len.to_u32() },
+    }
+    .Some(http.Request.from_wire(wire, move raw))
+}
+
+priv fn is_hop_by_hop(name_lower: str) -> bool {
+    name_lower == "connection" ||
+    name_lower == "keep-alive" ||
+    name_lower == "proxy-connection" ||
+    name_lower == "transfer-encoding" ||
+    name_lower == "upgrade"
+}
+
+/// Parses CRLF-separated "Name: Value" lines from http.Response.headers into (lowercase_name, value) pairs.
+pub fn parse_response_headers(raw_headers: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let lines = raw_headers.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let colon = line.find(":") catch { _ => continue }
+        if colon == 0u64 { continue }
+        let k = to_lower_ascii(line[0..colon].trim())
+        let v = line[(colon + 1u64)..line.len()].trim()
+        if !k.is_empty() && !is_hop_by_hop(k) {
+            out.push((k, v))
+        }
+    }
+    out
+}
+
+priv fn h2_message_to_request(msg: http.H2Message) -> Option<http.Request> {
+    let method = "GET"
+    let path = "/"
+    let authority = ""
+    let hdrs: Vec<(str, str)> = []
+
+    for i in 0..msg.headers.len() {
+        let f = msg.headers[i]
+        let name = to_lower_ascii(bytes_to_str_lossy(f.name.view_of()))
+        let val = bytes_to_str_lossy(f.value.view_of())
+        if name == ":method" {
+            method = val
+        } else if name == ":path" {
+            path = val
+        } else if name == ":authority" {
+            authority = val
+        } else if name == ":scheme" {
+            // ignored
+        } else if !name.is_empty() {
+            hdrs.push((name, val))
+        }
+    }
+
+    build_http_request(method, path, authority, hdrs, msg.body.view_of())
+}
+
+priv fn response_to_h2_message(resp: http.Response, is_head: bool) -> http.H2Message needs { std.sys.Clock } {
+    let fields: Vec<http.H2Field> = []
+    let status_s = "${resp.status}"
+    fields.push(http.H2Field.new(std.bytes.of_str(":status").view_of(), std.bytes.of_str(status_s).view_of()))
+
+    let date_s = http.format_date(std.sys.Clock.wall())
+    fields.push(http.H2Field.new(std.bytes.of_str("date").view_of(), std.bytes.of_str(date_s).view_of()))
+
+    if !resp.content_type.is_empty() {
+        fields.push(http.H2Field.new(std.bytes.of_str("content-type").view_of(), std.bytes.of_str(resp.content_type).view_of()))
+    }
+
+    let body_bytes: Vec<u8> = if is_head { [] } else {
+        let src = resp.body.as_bytes()
+        let v: Vec<u8> = Vec.with_capacity(src.len)
+        for i in 0..src.len { v.push(src[i]) }
+        v
+    }
+    let cl_s = "${resp.body.len()}"
+    fields.push(http.H2Field.new(std.bytes.of_str("content-length").view_of(), std.bytes.of_str(cl_s).view_of()))
+
+    let extra = parse_response_headers(resp.headers)
+    for i in 0..extra.len() {
+        let (k, v) = extra[i]
+        if k == "content-type" || k == "content-length" || k == "date" { continue }
+        fields.push(http.H2Field.new(std.bytes.of_str(k).view_of(), std.bytes.of_str(v).view_of()))
+    }
+
+    http.H2Message { headers: move fields, body: move body_bytes, trailers: [] }
+}
+
+/// Serves HTTP/2 (RFC 9113) over an open TLS stream negotiated via ALPN "h2".
+pub fn serve_tls_h2(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    move stream: tls.io.Stream,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let s = move stream
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let h2 = http.H2Conn.open(http.H2Role.Server, http.H2Config {}, mut out)
+
+    // Send server SETTINGS preface immediately
+    if !out.is_empty() {
+        let (s2, ok) = write_all_tls(move s, out.view_of())
+        s = move s2
+        out.clear()
+        if !ok {
+            s.close()
+            return
+        }
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let idle_deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 30000u64
+
+    loop {
+        let (s2, flow) = s.read(mut rx)
+        s = move s2
+
+        let at: u64 = 0
+        let h2_failed = false
+        let got_goaway = false
+
+        while at < rx.len() {
+            let ev_res: Result<Option<http.H2Event>, http.H2Error> = try {
+                .Ok(h2.receive(rx.view_of(), mut at, mut out)?)
+            } catch { e => .Err(e) }
+
+            match ev_res {
+                .Err(_) => {
+                    h2_failed = true
+                    break
+                }
+                .Ok(ev_opt) => {
+                    match ev_opt {
+                        .None => break,
+                        .Some(ev) => {
+                            idle_deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 30000u64
+                            match ev {
+                                .Message { stream: sid, message } => {
+                                    let req_opt = h2_message_to_request(message)
+                                    let (resp, is_head) = match req_opt {
+                                        .Some(req) => {
+                                            let hd = req.method() == http.Method.Head
+                                            (dispatch_request(state, req), hd)
+                                        }
+                                        .None => (http.Response.text(400u16, "Bad Request"), false),
+                                    }
+                                    let h2_resp = response_to_h2_message(resp, is_head)
+                                    let _ = h2.respond(sid, move h2_resp, mut out) catch { _ => () }
+                                }
+                                .GoAway { .. } => {
+                                    got_goaway = true
+                                    break
+                                }
+                                .Reset { .. } => {}
+                                .Informational { .. } => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact consumed bytes from rx
+        if at > 0u64 {
+            let rem = std.bytes.Bytes.new()
+            if at < rx.len() {
+                let rv = rx.view_of()
+                rem.push_bytes(rv[at..rx.len()])
+            }
+            rx = move rem
+        }
+
+        // Flush any queued H2 frames (SETTINGS ACK, PING ACK, HEADERS, DATA, WINDOW_UPDATE)
+        if !out.is_empty() {
+            let (s3, ok) = write_all_tls(move s, out.view_of())
+            s = move s3
+            out.clear()
+            if !ok {
+                s.close()
+                return
+            }
+        }
+
+        if h2_failed || got_goaway {
+            s.close()
+            return
+        }
+
+        match flow {
+            .Moved { .. } => {
+                idle_deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 30000u64
+            }
+            .Blocked => {
+                if (std.sys.Clock.now() / 1_000_000u64) > idle_deadline_ms {
+                    s.close()
+                    return
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            .Ended => {
+                s.close()
+                return
+            }
+            .Failed { .. } => {
+                s.close()
+                return
+            }
+        }
+    }
+
+    s.close()
+}
