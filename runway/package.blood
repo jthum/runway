@@ -6,6 +6,6 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
-        Dep { name: "runnable", source: .Git { url: "https://github.com/jthum/runnable-blood.git", rev: "b4ad46c7a37f267e8a020b312519ab1043408ecc", path: "runnable" }, caps: [.Clock] }
+        Dep { name: "runnable", source: .Git { url: "https://github.com/jthum/runnable-blood.git", rev: "bfe255c6851a71fcbe0b1fb7bf5837942a67384e", path: "runnable" }, caps: [.Clock] }
     ]
 }

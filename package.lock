@@ -23,8 +23,8 @@ Lock {
       name: "runnable"
       url: "https://github.com/jthum/runnable-blood.git"
       version: "0.3.0"
-      commit: "b4ad46c7a37f267e8a020b312519ab1043408ecc"
-      hash: "blake3:00719c4ea5fb9e3ff9ab91c3615bb90f04eee89d36fe8ebcffc45643e58b8227"
+      commit: "bfe255c6851a71fcbe0b1fb7bf5837942a67384e"
+      hash: "blake3:2798de2bf6955231bebfbc33c18681b501383a070151625765eb6d80a4692c5b"
       path: "runnable"
       caps: [.Clock]
     }
