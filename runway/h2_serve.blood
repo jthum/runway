@@ -132,15 +132,16 @@ priv fn response_to_h2_message(resp: http.Response, is_head: bool) -> http.H2Mes
 /// Serves HTTP/2 (RFC 9113) over an open TLS stream negotiated via ALPN "h2".
 pub fn serve_tls_h2(
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    mut poller: std.sys.Poller,
     move stream: tls.io.Stream,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     let s = move stream
     let out = std.bytes.Bytes.with_capacity(4096u64)
     let h2 = http.H2Conn.open(http.H2Role.Server, http.H2Config {}, mut out)
 
     // Send server SETTINGS preface immediately
     if !out.is_empty() {
-        let (s2, ok) = write_all_tls(move s, out.view_of())
+        let (s2, ok) = write_all_tls(mut poller, move s, out.view_of())
         s = move s2
         out.clear()
         if !ok {
@@ -213,7 +214,7 @@ pub fn serve_tls_h2(
 
         // Flush any queued H2 frames (SETTINGS ACK, PING ACK, HEADERS, DATA, WINDOW_UPDATE)
         if !out.is_empty() {
-            let (s3, ok) = write_all_tls(move s, out.view_of())
+            let (s3, ok) = write_all_tls(mut poller, move s, out.view_of())
             s = move s3
             out.clear()
             if !ok {
@@ -232,11 +233,14 @@ pub fn serve_tls_h2(
                 idle_deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 30000u64
             }
             .Blocked => {
-                if (std.sys.Clock.now() / 1_000_000u64) > idle_deadline_ms {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                if now_ms > idle_deadline_ms {
                     s.close()
                     return
                 }
-                std.sys.Clock.sleep(std.time.millis(1))
+                let rem = idle_deadline_ms - now_ms
+                let wait_ms = if rem > 1000u64 { 1000u64 } else { rem }
+                poll_wait_fd(mut poller, s.borrow_fd(), s.wants_write(), wait_ms)
             }
             .Ended => {
                 s.close()
