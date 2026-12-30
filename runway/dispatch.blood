@@ -7,6 +7,7 @@ pub linear struct ServerState {
     pub tls_server: Option<tls.TlsServer> = .None,
     pub alt_svc: Option<str> = .None,
     pub acme_challenges: Map<str, str> = Map.new(),
+    pub h3_cert_gen: u64 = 1u64,
 }
 
 pub fn with_alt_svc(state: std.sync.Shared<std.sync.Mutex<ServerState>>, move resp: http.Response) -> http.Response {

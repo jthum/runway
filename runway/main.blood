@@ -97,6 +97,7 @@ priv fn run_reload_loop(
                 let (new_tls, te) = build_tls_server(st.table)
                 let old_tls = std.mem.replace(mut st.tls_server, move new_tls)
                 match move old_tls { .Some(t) => t.close(), .None => () }
+                st.h3_cert_gen += 1u64
                 t_errs = move te
             }
             (ch, move load_errs, move t_errs)
@@ -176,8 +177,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
 
     let site_count = table.sites.len()
     let has_tls = tls_srv is .Some(_)
-    let h3_cfg_opt: Option<quic.ServerConfig> = if cfg.https_port > 0u16 && cfg.http3 && has_tls {
-        build_h3_quic_config(table)
+    let h3_cfg_opt: Option<quic.ServerConfig> = if cfg.https_port > 0u16 && cfg.http3 {
+        .Some(build_h3_quic_config(table))
     } else {
         .None
     }

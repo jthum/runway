@@ -571,6 +571,7 @@ pub fn acme_sync_sites(
                 .Some(t) => t.close(),
                 .None => (),
             }
+            st.h3_cert_gen += 1u64
         }
     }
     updated

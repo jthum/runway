@@ -14,34 +14,149 @@ priv struct PendingH3Req {
     body: std.bytes.Bytes,
 }
 
-/// Builds a quic.ServerConfig from the first TLS-enabled site's cert and key PEM files.
-/// Note: pkg/quic v0.0.25 ServerConfig accepts a single cert/key pair (no multi-cert SNI callback yet).
-pub fn build_h3_quic_config(table: SiteTable) -> Option<quic.ServerConfig> needs { std.sys.Fs } {
+priv struct H3CertSpec {
+    host: str,
+    cert_path: str,
+    key_path: str,
+}
+
+/// Maps a Runway HostPattern to a QUIC SNI key:
+/// - catch-all `*` -> `"*"`
+/// - exact host `example.com` -> `"example.com"`
+/// - single-label wildcard `:sub.example.com` -> `"*.example.com"`
+/// - multi-param patterns -> `""` (not representable as a single-label wildcard SNI key)
+pub fn host_pattern_to_sni(pat: HostPattern) -> str {
+    if pat.is_catch_all {
+        return "*"
+    }
+    if pat.is_exact() {
+        return pat.raw.clone()
+    }
+    if pat.labels.len() >= 2u64 {
+        let first_is_param = match pat.labels[0] {
+            .Param(_) => true,
+            .Literal(_) => false,
+        }
+        if first_is_param {
+            let out = std.bytes.Bytes.new()
+            out.push_str("*")
+            for i in 1..pat.labels.len() {
+                match pat.labels[i] {
+                    .Literal(lit) => {
+                        out.push_str(".")
+                        out.push_str(lit)
+                    }
+                    .Param(_) => return "",
+                }
+            }
+            return out.to_str() catch { _ => "" }
+        }
+    }
+    ""
+}
+
+priv fn collect_h3_cert_specs(table: SiteTable) -> Vec<H3CertSpec> {
+    let specs: Vec<H3CertSpec> = []
     for i in 0..table.sites.len() {
         let decl = table.sites[i].decl
         let .Some(tf) = decl.tls else { continue }
-        let cert_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tf.cert_path)?) } catch { _ => .None }
-        let .Some(cert_vec) = cert_opt else { continue }
-        let key_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tf.key_path)?) } catch { _ => .None }
-        let .Some(key_vec) = key_opt else { continue }
+        let primary_sni = host_pattern_to_sni(decl.primary_host)
+        if !primary_sni.is_empty() {
+            specs.push(H3CertSpec {
+                host: primary_sni,
+                cert_path: tf.cert_path.clone(),
+                key_path: tf.key_path.clone(),
+            })
+        }
+        for a in 0..decl.aliases.len() {
+            let alias_sni = host_pattern_to_sni(decl.aliases[a])
+            if !alias_sni.is_empty() {
+                specs.push(H3CertSpec {
+                    host: alias_sni,
+                    cert_path: tf.cert_path.clone(),
+                    key_path: tf.key_path.clone(),
+                })
+            }
+        }
+    }
+    specs
+}
 
-        let cert_b = std.bytes.Bytes.with_capacity(cert_vec.len())
-        cert_b.push_bytes(cert_vec.view_of())
-        let key_b = std.bytes.Bytes.with_capacity(key_vec.len())
-        key_b.push_bytes(key_vec.view_of())
+priv fn read_pem_bytes(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let vec_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+    let .Some(v) = vec_opt else { return .None }
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    b.push_bytes(v.view_of())
+    .Some(move b)
+}
 
-        return .Some(quic.ServerConfig {
+/// Builds a multi-certificate quic.ServerConfig from all TLS-enabled sites in `table`.
+/// When no sites have certs yet (e.g. awaiting ACME), returns a certless config ready for live `set_cert`.
+pub fn build_h3_quic_config(table: SiteTable) -> quic.ServerConfig needs { std.sys.Fs } {
+    let specs = collect_h3_cert_specs(table)
+    let certs: Vec<quic.ServerCert> = []
+    for i in 0..specs.len() {
+        let sp = specs[i]
+        let .Some(cert_b) = read_pem_bytes(sp.cert_path) else { continue }
+        let .Some(key_b) = read_pem_bytes(sp.key_path) else { continue }
+        certs.push(quic.ServerCert {
+            host: sp.host.clone(),
             cert_pem: move cert_b,
             key_pem: move key_b,
-            alpn: ["h3"],
         })
     }
-    .None
+    quic.ServerConfig {
+        certs: move certs,
+        alpn: ["h3"],
+    }
+}
+
+priv fn vec_contains_str(list: Vec<str>, needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+priv fn sync_h3_certs(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    mut srv: h3.Server,
+    mut active_hosts: Vec<str>,
+) needs { quic.Native, std.sys.Fs, std.sys.Stdio } {
+    let specs = state.with_mutex() { st => collect_h3_cert_specs(st.table) }
+    let next_hosts: Vec<str> = []
+
+    for i in 0..specs.len() {
+        let sp = specs[i]
+        let .Some(cert_b) = read_pem_bytes(sp.cert_path) else { continue }
+        let .Some(key_b) = read_pem_bytes(sp.key_path) else { continue }
+        let ok = try {
+            srv.set_cert(sp.host, cert_b.view_of(), key_b.view_of())?
+            true
+        } catch { e => {
+            let _ = std.sys.Stdio.write_err_bytes("[runway] h3 set_cert failed for ${sp.host}: $e\n") catch { _ => () }
+            false
+        } }
+        if ok && !vec_contains_str(next_hosts, sp.host) {
+            next_hosts.push(sp.host.clone())
+        }
+    }
+
+    for i in 0..active_hosts.len() {
+        let old_h = active_hosts[i]
+        if !vec_contains_str(next_hosts, old_h) {
+            let _ = srv.remove_cert(old_h)
+        }
+    }
+    active_hosts.clear()
+    for i in 0..next_hosts.len() {
+        active_hosts.push(next_hosts[i].clone())
+    }
 }
 
 priv fn dispatch_and_send_h3(
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
-    mut srv: http.h3.Server,
+    mut srv: h3.Server,
     conn_id: u64,
     stream_id: quic.StreamId,
     pending: PendingH3Req,
@@ -61,20 +176,20 @@ priv fn dispatch_and_send_h3(
         .None => (http.Response.text(400u16, "Bad Request"), false),
     }
 
-    let h3_hdrs: Vec<http.h3.Header> = []
+    let h3_hdrs: Vec<h3.Header> = []
     let date_s = http.format_date(std.sys.Clock.wall())
-    h3_hdrs.push(http.h3.Header.new("date", date_s))
+    h3_hdrs.push(h3.Header.new("date", date_s))
     if !resp.content_type.is_empty() {
-        h3_hdrs.push(http.h3.Header.new("content-type", resp.content_type.clone()))
+        h3_hdrs.push(h3.Header.new("content-type", resp.content_type.clone()))
     }
     let cl_s = "${resp.body.len()}"
-    h3_hdrs.push(http.h3.Header.new("content-length", cl_s))
+    h3_hdrs.push(h3.Header.new("content-length", cl_s))
 
     let extra = parse_response_headers(resp.headers)
     for i in 0..extra.len() {
         let (k, v) = extra[i]
         if k == "content-type" || k == "content-length" || k == "date" { continue }
-        h3_hdrs.push(http.h3.Header.new(k, v))
+        h3_hdrs.push(h3.Header.new(k, v))
     }
 
     let empty: [u8; 0] = []
@@ -82,15 +197,23 @@ priv fn dispatch_and_send_h3(
     let _ = srv.send_response_bytes(conn_id, stream_id, resp.status, h3_hdrs, body_slice) catch { _ => () }
 }
 
-/// Runs the HTTP/3 (QUIC/UDP) server loop on the same port as HTTPS, feeding the shared dispatch pipeline.
+/// Runs the HTTP/3 (QUIC/UDP) server loop on the same port as HTTPS, feeding the shared dispatch pipeline
+/// and hot-swapping per-site SNI certificates whenever sites reload or ACME issues/renews a cert.
 pub fn run_h3_server(
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
     local: std.sys.SocketAddr,
     quic_cfg: quic.ServerConfig,
     stop: std.sync.Atomic<bool>,
 ) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let srv_opt: Option<http.h3.Server> = try {
-        .Some(http.h3.Server.bind(local, quic_cfg, http.h3.Config {})?)
+    let initial_hosts: Vec<str> = []
+    for i in 0..quic_cfg.certs.len() {
+        let h = quic_cfg.certs[i].host
+        if !vec_contains_str(initial_hosts, h) {
+            initial_hosts.push(h.clone())
+        }
+    }
+    let srv_opt: Option<h3.Server> = try {
+        .Some(h3.Server.bind(local, quic_cfg, h3.Config {})?)
     } catch { _ => .None }
     let .Some(srv) = srv_opt else {
         let _ = std.sys.Stdio.write_err_bytes("[runway] failed to bind HTTP/3 UDP listener\n") catch { _ => () }
@@ -98,10 +221,19 @@ pub fn run_h3_server(
     }
     defer srv.close()
 
+    let seen_gen: u64 = state.with_mutex() { st => st.h3_cert_gen }
+    let active_hosts: Vec<str> = move initial_hosts
     let pending_map: Map<H3StreamKey, PendingH3Req> = Map.new()
 
     loop {
         if stop.load(std.sync.Ordering.Relaxed) { break }
+
+        let cur_gen = state.with_mutex() { st => st.h3_cert_gen }
+        if cur_gen != seen_gen {
+            sync_h3_certs(state, mut srv, mut active_hosts)
+            seen_gen = cur_gen
+        }
+
         let _ = srv.drive_once(20u64) catch { _ => () }
         let sent_any = false
 
