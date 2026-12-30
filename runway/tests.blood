@@ -274,18 +274,3 @@ test "ACME base64url, JWK thumbprint, ES256 JWS, and PKCS#10 DER CSR" {
         assert(csr[0] == 0x30u8)
     }
 }
-
-
-test "HTTP/3 SNI host pattern mapping" {
-    let .Some(p_exact) = HostPattern.parse("Oddmint.Local") else { assert(false); return }
-    assert(host_pattern_to_sni(p_exact) == "oddmint.local")
-
-    let .Some(p_wild) = HostPattern.parse(":client.clients.local") else { assert(false); return }
-    assert(host_pattern_to_sni(p_wild) == "*.clients.local")
-
-    let .Some(p_catch) = HostPattern.parse("*") else { assert(false); return }
-    assert(host_pattern_to_sni(p_catch) == "*")
-
-    let .Some(p_multi) = HostPattern.parse(":a.:b.example.com") else { assert(false); return }
-    assert(host_pattern_to_sni(p_multi) == "")
-}

@@ -1,5 +1,5 @@
 Workspace {
-    members: ["runway", "deps/runnable", "vendor/quic", "vendor/http_h3"]
+    members: ["runway", "deps/runnable"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]

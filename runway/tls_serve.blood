@@ -284,7 +284,7 @@ priv fn serve_tls_h1(
         }
         let http_req = http.Request.from_wire(wire, move req_bytes)
         let body_mode = if http_req.method() == http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
-        let resp = with_alt_svc(state, dispatch_request(state, http_req))
+        let resp = dispatch_https(state, http_req)
 
         req_count += 1u64
         let close_conn = !head.keep_alive || req_count >= max_reqs

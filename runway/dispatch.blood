@@ -5,19 +5,7 @@ pub linear struct ServerState {
     pub sites_dir: str,
     pub table: SiteTable,
     pub tls_server: Option<tls.TlsServer> = .None,
-    pub alt_svc: Option<str> = .None,
     pub acme_challenges: Map<str, str> = Map.new(),
-    pub h3_cert_gen: u64 = 1u64,
-}
-
-pub fn with_alt_svc(state: std.sync.Shared<std.sync.Mutex<ServerState>>, move resp: http.Response) -> http.Response {
-    let alt = state.with_mutex() { st => st.alt_svc.clone() }
-    if alt is .Some(val) {
-        if resp.header("alt-svc") is .None {
-            return resp.with_header("Alt-Svc", val)
-        }
-    }
-    resp
 }
 
 pub fn ServerState.close(move st: ServerState) {
@@ -347,6 +335,82 @@ pub fn dispatch_request(
     }
 }
 
+/// Converts a protocol-neutral method, path, authority, headers, and body into an http.Request
+/// for the shared dispatch_request pipeline.
+pub fn build_http_request(
+    method: str,
+    path: str,
+    authority: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> Option<http.Request> {
+    let raw = std.bytes.Bytes.with_capacity(256u64 + body.len)
+    let m = if method.is_empty() { "GET" } else { method }
+    let p = if path.is_empty() { "/" } else { path }
+    raw.push_str("$m $p HTTP/1.1\r\n")
+
+    let has_host = false
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        let lk = to_lower_ascii(k)
+        if lk.starts_with(":") { continue }
+        if lk == "host" { has_host = true }
+        raw.push_str("$k: $v\r\n")
+    }
+    if !has_host && !authority.is_empty() {
+        raw.push_str("Host: $authority\r\n")
+    }
+    if body.len > 0u64 {
+        raw.push_str("Content-Length: ${body.len}\r\n")
+    }
+    raw.push_str("\r\n")
+    let head_end = raw.len()
+    if body.len > 0u64 {
+        raw.push_bytes(body)
+    }
+
+    let head = http.parse_head(raw.view_of(), head_end) catch { _ => return .None }
+    let wire = http.WireRequest {
+        head: head,
+        body: std.bytes.Span { off: head_end.to_u32(), len: body.len.to_u32() },
+    }
+    .Some(http.Request.from_wire(wire, move raw))
+}
+
+priv fn is_hop_by_hop(name_lower: str) -> bool {
+    name_lower == "connection" ||
+    name_lower == "keep-alive" ||
+    name_lower == "proxy-connection" ||
+    name_lower == "transfer-encoding" ||
+    name_lower == "upgrade"
+}
+
+/// Parses CRLF-separated "Name: Value" lines from http.Response.headers into (lowercase_name, value) pairs.
+pub fn parse_response_headers(raw_headers: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let lines = raw_headers.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let colon = line.find(":") catch { _ => continue }
+        if colon == 0u64 { continue }
+        let k = to_lower_ascii(line[0..colon].trim())
+        let v = line[(colon + 1u64)..line.len()].trim()
+        if !k.is_empty() && !is_hop_by_hop(k) {
+            out.push((k, v))
+        }
+    }
+    out
+}
+
+/// Single dispatch point for all HTTPS transports (HTTP/1.1 and HTTP/2 over TLS).
+pub fn dispatch_https(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    dispatch_request(state, req)
+}
+
 /// http.ConnHandler layer for Blood's non-blocking HTTP/1.1 reactor.
 pub layer RunwayConnHandler(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.ConnHandler needs { std.sys.Fs, std.sys.Clock } {
     fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
@@ -358,7 +422,7 @@ pub layer RunwayConnHandler(state: std.sync.Shared<std.sync.Mutex<ServerState>>)
         rx_copy.push_bytes(rx)
         let http_req = http.Request.from_wire(req, move rx_copy)
         let body_mode = if http_req.method() == http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
-        let resp = with_alt_svc(state, dispatch_request(state, http_req))
+        let resp = dispatch_request(state, http_req)
         http.write_response(mut tx, move resp, date, close, body_mode)
     }
 }

@@ -1,6 +1,6 @@
 # Runway — Design from First Principles
 
-Working name: **Runway**. A lean, single-binary, forward-looking web server written in Blood, using **Runnable** (a sandboxed ES-subset scripting VM) as both its configuration language and its per-site programmability layer. Defaults to HTTP/3 (QUIC), HTTP/2 (ALPN), HTTP/1.1 keep-alive, and automatic ACME HTTP-01 HTTPS.
+Working name: **Runway**. A lean, single-binary, forward-looking web server written in Blood, using **Runnable** (a sandboxed ES-subset scripting VM) as both its configuration language and its per-site programmability layer. Serves HTTP/2 (ALPN) and HTTP/1.1 with keep-alive, with automatic ACME HTTP-01 HTTPS.
 
 ---
 
@@ -25,9 +25,10 @@ Runway serves all protocols through one unified `dispatch_request` pipeline:
 - **Concurrent HTTPS (TCP `--https-port`, default `8443`):** Epoll-driven (`std.sys.Poll`) non-blocking accept loop feeding a bounded channel and 64 concurrent TLS worker tasks using kernel readiness waits (zero sleep ticks) and per-site SNI certificate selection.
   - **HTTP/2 over TLS (ALPN `h2`):** Multiplexed streams via Blood's `http.H2Conn` feeding the shared dispatch path.
   - **HTTP/1.1 keep-alive fallback (ALPN `http/1.1`):** Persistent connections (up to 1,000 requests/connection, 30 s idle timeout, pipelined-byte preservation, no forced `Connection: close`).
-- **HTTP/3 over QUIC (UDP `--https-port`, enabled by default):** Runs `http.h3.Server` (`pkg/quic`) on the same port as TCP HTTPS. TCP HTTPS responses automatically advertise `Alt-Svc: h3=":<port>"; ma=2592000`. Pass `--no-http3` to disable UDP HTTP/3 and `Alt-Svc`.
-  - **Multi-cert SNI & live hot-swap:** Vendored `vendor/quic` (see `vendor/quic/UPSTREAM.md`) extends `quic_shim.c` with a `pthread_rwlock_t`-guarded SNI table (`SSL_CTX_set_tlsext_servername_callback` + `SSL_set_SSL_CTX`) supporting exact hostnames, single-label wildcards (`*.example.com`), default fallback (`*`), and live `set_cert` / `remove_cert` hot-swapping. Both `sites/` hot-reloads and ACME HTTP-01 issuance/renewal update HTTP/3 certificates live with zero restarts.
-  - **Self-contained native linking:** On Linux, `vendor/quic/package.blood` statically links `libngtcp2`, `libngtcp2_crypto_ossl`, `libssl`, `libcrypto`, `libz`, and `libzstd`, leaving only glibc (`libc.so.6`, `libm.so.6`) dynamic.
+
+HTTPS/1.1 and HTTP/2 both call `dispatch_https` in `runway/dispatch.blood`, which forwards to `dispatch_request`. A multiplexed transport converts requests to `http.Request` with `build_http_request` and serializes responses with `parse_response_headers`; its certificates are the per-site entries in `ServerState.table`.
+
+**Parked: HTTP/3.** The full HTTP/3 implementation is preserved on the `http3` branch. It was removed from `main` because it required vendoring and patching Blood's QUIC packages and linking native OpenSSL and ngtcp2 libraries. Revisit it once Blood supports QUIC cleanly, either in pure Blood or with multi-certificate SNI upstream. Re-enabling takes three steps: add the upstream `quic` and `http.h3` dependencies, restore `runway/h3_serve.blood` from `http3` and start it in `main.blood` using the shared dispatch and certificate helpers, and add `Alt-Svc` in `dispatch_https`.
 
 ---
 
@@ -96,7 +97,7 @@ Precedence (most specific wins):
 2. **Pattern match** — `:name` label patterns, ranked by more literal labels first, then deterministic filename order.
 3. **Catch-all** — `_.js` (`*`).
 
-Pipeline (shared by HTTP/1.1, HTTPS/1.1, HTTP/2, and HTTP/3):
+Pipeline (shared by HTTP/1.1, HTTPS/1.1, and HTTP/2):
 1. **ACME HTTP-01 fast path** — if path starts with `/.well-known/acme-challenge/` and matches an active token, return `200` with key authorization immediately.
 2. **Parse & normalize host** from `Host` header and match site (missing -> `404`).
 3. **Gatekeeper** — if `allow` is set, evaluate `allow(host)` inside the site's sandboxed VM (falsy -> `403`).
