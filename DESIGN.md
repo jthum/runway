@@ -1,6 +1,6 @@
-# Runway v0.1 — Design from First Principles
+# Runway — Design from First Principles
 
-Working name: **Runway**. A lean, single-binary web server written in Blood, using **Runnable** (a sandboxed ES-subset scripting VM) as both its configuration language and its per-site programmability layer.
+Working name: **Runway**. A lean, single-binary, forward-looking web server written in Blood, using **Runnable** (a sandboxed ES-subset scripting VM) as both its configuration language and its per-site programmability layer. Defaults to HTTP/3 (QUIC), HTTP/2 (ALPN), HTTP/1.1 keep-alive, and automatic ACME HTTP-01 HTTPS.
 
 ---
 
@@ -17,7 +17,31 @@ Runway starts from three first principles:
 
 ---
 
-## 2. Config Grammar & Filename-to-Host Mapping
+## 2. Transport & Protocol Stack
+
+Runway serves all protocols through one unified `dispatch_request` pipeline:
+
+- **Plain HTTP (TCP `--port`, default `8080`):** Non-blocking epoll reactor (`http.Reactor`) with HTTP/1.1 keep-alive. Also answers ACME HTTP-01 challenges on `/.well-known/acme-challenge/<token>`.
+- **Concurrent HTTPS (TCP `--https-port`, default `8443`):** Non-blocking accept loop feeding a bounded channel and 64 concurrent TLS worker tasks, with per-site SNI certificate selection.
+  - **HTTP/2 over TLS (ALPN `h2`):** Multiplexed streams via Blood's `http.H2Conn` feeding the shared dispatch path.
+  - **HTTP/1.1 keep-alive fallback (ALPN `http/1.1`):** Persistent connections (up to 1,000 requests/connection, 30 s idle timeout, pipelined-byte preservation, no forced `Connection: close`).
+- **HTTP/3 over QUIC (UDP `--https-port`, enabled by default):** Runs `http.h3.Server` (`pkg/quic`) on the same port as TCP HTTPS. TCP HTTPS responses automatically advertise `Alt-Svc: h3=":<port>"; ma=2592000`. Pass `--no-http3` to disable UDP HTTP/3 and `Alt-Svc`.
+  - *Current Blood `pkg/quic` limitation:* `quic.ServerConfig` accepts a single certificate/key pair rather than an SNI callback, so HTTP/3 serves the first configured TLS certificate until `pkg/quic` adds multi-cert SNI dispatch. TCP HTTPS (H2/H1.1) performs full per-site SNI.
+
+---
+
+## 3. Automatic HTTPS (ACME HTTP-01)
+
+Any exact-host site without an explicit `tls(cert, key)` statement is eligible for automatic ACME HTTP-01 provisioning when `--acme-directory <url>` is configured:
+- Generates and persists a P-256 account key (`<acme-dir>/account.key.pem`) and per-domain P-256 certificate keys.
+- Implements RFC 8555 ES256 JWS signing, JWK SHA-256 thumbprints, DER PKCS#10 CSR generation with SAN extensions, order/authorization/challenge/finalize polling, and atomic PEM persistence (`<acme-dir>/<domain>/{cert,key}.pem`).
+- Publishes key authorizations directly in-memory to the HTTP listener at `/.well-known/acme-challenge/<token>`.
+- Checks certificate expiration via `x509.parse_der` and skips re-issuance whenever > 30 days remain; renews automatically in the background (hourly check) and hot-reloads the live TLS server.
+- Supports `--acme-ca-cert <pem>` for testing against local Pebble or private CAs.
+
+---
+
+## 4. Config Grammar & Filename-to-Host Mapping
 
 ### Filename -> Host Pattern
 Every `.js` file in `sites/` maps its stem (filename without `.js`) to a host pattern:
@@ -37,13 +61,13 @@ The server prepends:
 import { root, alias, cache, redirect, header, tls, allow, get, post, put, del, route, json, html, text } from "server"
 ```
 
-Supported statements in v0.1:
+Supported statements:
 - `root(path)` — Static file directory. Supports `:param` and `:host` interpolation for pattern sites.
 - `alias(host_pattern)` — Additional exact or `:param` host that routes to this site.
 - `cache(spec)` — Sets `Cache-Control` on static responses. Accepts readable durations (`"30s"`, `"10m"`, `"1h"`, `"7d"`), `"immutable"`, `"no-store"`, or a raw header value.
 - `redirect(from, to, status?)` — Redirect rule (default `302`; supports `301`, `302`, `307`, `308`). Trailing `*` captures the path suffix and substitutes into `*` in `to`.
 - `header(name, value)` — Adds a default response header to every response from this site.
-- `tls(cert_pem_path, key_pem_path)` — Explicit PEM certificate chain and private key for HTTPS SNI (v0.1; automatic ACME in v0.2).
+- `tls(cert_pem_path, key_pem_path)` — Explicit PEM certificate chain and private key for HTTPS SNI. Omit on exact-host sites to use automatic ACME HTTP-01.
 - `allow(fn)` — Host gatekeeper `(host) => boolean` for pattern and catch-all sites. Required before enabling on-demand TLS on `*`.
 - `get(pattern, fn)`, `post(pattern, fn)`, `put(pattern, fn)`, `del(pattern, fn)`, `route(method, pattern, fn)` — Programmable HTTP routes. Patterns support exact paths (`/api/hello`), named segments (`/users/:id`), and trailing wildcards (`/files/*` -> `req.params.rest`).
 - Response helpers: `json(data, status?)`, `html(str, status?)`, `text(str, status?)`.
@@ -62,7 +86,7 @@ Return values accepted:
 
 ---
 
-## 3. Site Matching & Precedence
+## 5. Site Matching & Request Pipeline
 
 Incoming requests extract the `Host` header (lowercased, port stripped). On HTTPS, TLS SNI selects the certificate while `Host` selects the site.
 
@@ -71,47 +95,29 @@ Precedence (most specific wins):
 2. **Pattern match** — `:name` label patterns, ranked by more literal labels first, then deterministic filename order.
 3. **Catch-all** — `_.js` (`*`).
 
-If the matched site defines `allow(fn)`, `allow(host)` runs before routing. Returning falsy yields `403 Forbidden`.
-
----
-
-## 4. Request Pipeline
-
-For each HTTP/HTTPS request:
-1. **Parse & normalize host** from `Host` header.
-2. **Match site** in the active `SiteTable` snapshot (exact -> pattern -> catch-all). Missing site -> `404`.
-3. **Gatekeeper** — if `allow` is set, evaluate `allow(host)` inside the site's sandboxed VM.
-4. **Redirects** — evaluate native redirect rules in declaration order. First match returns redirect with `Location`.
-5. **Script routes** — evaluate compiled routes matching method + path. First match invokes the site's Runnable closure under per-request limits and converts the return value to `http.Response`.
-6. **Static files** — if `root` is configured, interpolate `:host` / host `:param`s safely and serve via Blood's `http.serve_file` (`index.html`, MIME detection, `ETag`, `Last-Modified`, `Range`, `nosniff`, symlinks forbidden, `Cache-Control`). If `Accept-Encoding` includes `gzip` and the body is compressible (256 B – 1 MiB), compress with `std.compress.gzip`.
-7. **Site headers** — apply any `header(name, value)` defaults not already set on the response.
+Pipeline (shared by HTTP/1.1, HTTPS/1.1, HTTP/2, and HTTP/3):
+1. **ACME HTTP-01 fast path** — if path starts with `/.well-known/acme-challenge/` and matches an active token, return `200` with key authorization immediately.
+2. **Parse & normalize host** from `Host` header and match site (missing -> `404`).
+3. **Gatekeeper** — if `allow` is set, evaluate `allow(host)` inside the site's sandboxed VM (falsy -> `403`).
+4. **Redirects** — evaluate native redirect rules in declaration order.
+5. **Script routes** — evaluate compiled routes matching method + path; invoke matched Runnable closure under per-request limits.
+6. **Static files** — interpolate `:host` / host `:param`s safely and serve via Blood's `http.serve_file` (`index.html`, MIME, `ETag`, `Last-Modified`, `Range`, `nosniff`, symlinks forbidden, `Cache-Control`) + gzip for compressible 256 B – 1 MiB bodies.
+7. **Site headers** — apply any `header(name, value)` defaults not already set.
 8. **Fallback** — `404 Not Found`.
 
 ---
 
-## 5. Hot-Reload Model
+## 6. Hot-Reload & Security Model
 
-A background reload loop polls `sites/` (default every 500 ms) tracking `(filename, mtime, size)` per `.js` file:
-- **Unchanged files** keep their existing compiled `Site` and live VM untouched.
-- **Added or modified files** are compiled in isolation in a fresh VM. If compilation, evaluation, or TLS PEM loading fails, the error is logged to stderr and the previous working version of that site (and all other sites) remains live.
-- **Deleted files** are removed from the active `SiteTable`.
-- Once the scan completes with changes, the new `SiteTable` snapshot (and rebuilt `tls.TlsServer` if any certificate changed) is swapped atomically under a short mutex lock.
-
----
-
-## 6. Security Model
-
-- **Strict host policy:** Sites run under `runnable.Host.Strict`. Only the `server` capability module is mounted in v0.1; no filesystem, network, or process access is exposed to scripts.
-- **Per-site resource limits:** Every VM enforces `max_steps` (100,000), `max_memory_bytes` (1 MiB), `max_call_depth` (64), and `max_duration_ms` (50 ms) per load and per request.
-- **Path traversal defense:** Static serving uses Blood's `http.serve_file` (which blocks `..` escapes and symlinks by default), and captured host parameters are restricted to `[a-z0-9-]`.
-- **Failure isolation:** A throwing handler returns `500 Internal Server Error` without affecting the server or other sites. A broken config edit never takes down healthy sites.
-- **Future capabilities:** `server/kv`, `server/db`, `server/fetch`, and `server/cache` will be granted explicitly per site via `Host.resolve`.
+- **Hot-reload:** Background loop polls `sites/` (default 500 ms, `--reload-ms 0` to disable) tracking `(filename, mtime, size)`. Unchanged sites keep their live VM; modified files compile in isolation so broken edits never take down healthy sites. Swaps `SiteTable` and rebuilds `TlsServer` atomically.
+- **Strict sandbox:** Sites run under `runnable.Host.Strict` with only the `server` capability module mounted. Per-VM limits: `max_steps` (100,000), `max_memory_bytes` (1 MiB), `max_call_depth` (64), `max_duration_ms` (50 ms).
+- **Path traversal defense:** `http.serve_file` blocks `..` escapes and symlinks; captured host labels are restricted to `[a-z0-9-]`.
 
 ---
 
 ## 7. Roadmap
 
-- **v0.2 — Automatic HTTPS (ACME HTTP-01):** Account registration, HTTP-01 challenge responder integrated into the request pipeline, certificate storage & auto-renewal. Tested first against local **Pebble**, then Let's Encrypt staging.
-- **v0.3 — On-Demand TLS & Wildcard DNS-01:** On-demand certificate issuance for pattern/`*` sites (enforcing mandatory `allow()`), plus pluggable DNS-01 provider modules (Cloudflare, GoDaddy) for true wildcard certificates.
-- **v0.4 — Events, Caching & Purge Hooks:** Generic `on("request", fn)`, `on("response", fn)`, `on("error", fn)`, `on("file.changed", fn)`, and native response cache + `purge()` for incremental site generation.
-- **v0.5 — Capabilities & Plugins:** Granted capability modules (`server/kv`, `server/db`, `server/fetch`, `schedule`/`cron`) and multi-file plugin hosting as the foundation for the CMS and agentic deployments.
+- **Multi-cert SNI for HTTP/3:** Wire per-site SNI into `http.h3.Server` once Blood's `pkg/quic` exposes an SNI cert-selection callback.
+- **On-Demand TLS & Wildcard DNS-01:** On-demand certificate issuance for pattern/`*` sites (enforcing mandatory `allow()`), plus pluggable DNS-01 provider modules (Cloudflare, GoDaddy) for wildcard certificates.
+- **Events, Caching & Purge Hooks:** Generic `on("request", fn)`, `on("response", fn)`, `on("error", fn)`, `on("file.changed", fn)`, and native response cache + `purge()` for incremental site generation.
+- **Capabilities & Plugins:** Granted capability modules (`server/kv`, `server/db`, `server/fetch`, `schedule`/`cron`) and multi-file plugin hosting.

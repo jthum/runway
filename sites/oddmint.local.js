@@ -16,7 +16,7 @@ cache("1h")
 header("X-Frame-Options", "DENY")
 header("Referrer-Policy", "strict-origin-when-cross-origin")
 
-// Explicit TLS cert + key for v0.1 HTTPS with SNI (automatic ACME arrives in v0.2)
+// Explicit TLS cert + key for local HTTPS (H1.1, H2, H3). Omit to use automatic ACME HTTP-01.
 tls("./certs/oddmint.local.crt", "./certs/oddmint.local.key")
 
 // Preserve old blog links with a permanent wildcard redirect

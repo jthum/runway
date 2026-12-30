@@ -7,7 +7,7 @@
 const allowed = ["partner.local", "preview.local"]
 allow((host) => allowed.includes(host))
 
-// Explicit fallback certificate for v0.1 HTTPS SNI testing
+// Explicit fallback certificate for local HTTPS SNI testing
 tls("./certs/partner.local.crt", "./certs/partner.local.key")
 
 root("./www/default")
